@@ -13,6 +13,7 @@ import datetime as _dt
 import html as _html
 import re
 import time
+from urllib.parse import quote as _quote
 
 import logging
 import httpx
@@ -47,13 +48,29 @@ PL_ACTS: dict[str, dict] = {
     "u.k.s.c.": dict(pub="DU", year=2005, pos=1398, name="Ustawa o kosztach sądowych w sprawach cywilnych"),
     "UKSC":     dict(pub="DU", year=2005, pos=1398, name="Ustawa o kosztach sądowych w sprawach cywilnych"),
     # księgi wieczyste, karne i administracyjne (pozycje sprawdzone w ELI 2026-10-18).
-    # Konstytucji celowo nie ma: ELI ma tylko PDF pierwotny z 1997 r. (bez zmian
-    # z 2006 i 2009), a jego warstwa tekstowa nie przechodzi kontroli odczytu.
+    # Konstytucja: tekstu jednolitego w Dz.U. nie ma, PDF pierwotny z 1997 r. nie ma zmian
+    # z 2006 i 2009 — źródłem jest tekst ujednolicony Kancelarii Sejmu z ELI (plik typu „U”),
+    # nieurzędowy, z kontrolą warstwy tekstowej i sprawdzeniem, że obejmuje akty zmieniające.
+    "Konstytucja": dict(pub="DU", year=1997, pos=483, name="Konstytucja Rzeczypospolitej Polskiej", tekst_u="D19970483Lj.pdf"),
+    "Konstytucji": dict(pub="DU", year=1997, pos=483, name="Konstytucja Rzeczypospolitej Polskiej", tekst_u="D19970483Lj.pdf"),
+    "Konstytucja RP": dict(pub="DU", year=1997, pos=483, name="Konstytucja Rzeczypospolitej Polskiej", tekst_u="D19970483Lj.pdf"),
+    "Konstytucji RP": dict(pub="DU", year=1997, pos=483, name="Konstytucja Rzeczypospolitej Polskiej", tekst_u="D19970483Lj.pdf"),
     "u.k.w.h.": dict(pub="DU", year=1982, pos=147,  name="Ustawa o księgach wieczystych i hipotece"),
+    "u.m.w.p.": dict(pub="DU", year=2002, pos=1679, name="Ustawa o minimalnym wynagrodzeniu za pracę"),
+    # AML (sprawdzone w ELI 2026-10-28)
+    "AML":      dict(pub="DU", year=2018, pos=723,  name="Ustawa o przeciwdziałaniu praniu pieniędzy oraz finansowaniu terroryzmu"),
+    "u.p.p.p.f.t.": dict(pub="DU", year=2018, pos=723, name="Ustawa o przeciwdziałaniu praniu pieniędzy oraz finansowaniu terroryzmu"),
+    "ustawy AML": dict(pub="DU", year=2018, pos=723, name="Ustawa o przeciwdziałaniu praniu pieniędzy oraz finansowaniu terroryzmu"),
+    "ustawy o przeciwdziałaniu praniu pieniędzy oraz finansowaniu terroryzmu": dict(pub="DU", year=2018, pos=723, name="Ustawa o przeciwdziałaniu praniu pieniędzy oraz finansowaniu terroryzmu"),
+    "ustawy o minimalnym wynagrodzeniu za pracę": dict(pub="DU", year=2002, pos=1679, name="Ustawa o minimalnym wynagrodzeniu za pracę"),
     "u.c.":     dict(pub="DU", year=2013, pos=1650, name="Ustawa o cudzoziemcach"),
     "ustawy o cudzoziemcach": dict(pub="DU", year=2013, pos=1650, name="Ustawa o cudzoziemcach"),
     # nabywanie nieruchomości przez cudzoziemców: akt pierwotny Dz.U. 1920 nr 31 poz. 178 (ELI DU/1920/178),
     # t.j. Dz.U. 2017 poz. 2278 (HTML); nowela Dz.U. 2026 poz. 1099 w życie 19.11.2026 (sprawdzone w ELI 2026-10-24)
+    # Regulamin Sejmu: uchwała w Monitorze Polskim (MP/1992/185), t.j. tylko w PDF
+    "Regulamin Sejmu":   dict(pub="MP", year=1992, pos=185, name="Regulamin Sejmu Rzeczypospolitej Polskiej"),
+    "Regulaminu Sejmu":  dict(pub="MP", year=1992, pos=185, name="Regulamin Sejmu Rzeczypospolitej Polskiej"),
+    "r.S.":              dict(pub="MP", year=1992, pos=185, name="Regulamin Sejmu Rzeczypospolitej Polskiej"),
     "UNNC":     dict(pub="DU", year=1920, pos=178,  name="Ustawa o nabywaniu nieruchomości przez cudzoziemców"),
     "u.n.n.c.": dict(pub="DU", year=1920, pos=178,  name="Ustawa o nabywaniu nieruchomości przez cudzoziemców"),
     "ustawy o nabywaniu nieruchomości przez cudzoziemców": dict(pub="DU", year=1920, pos=178, name="Ustawa o nabywaniu nieruchomości przez cudzoziemców"),
@@ -298,7 +315,9 @@ def _nowelizacje_po(zmieniajace: list[dict], data: str,
 def _adres_dz_u(ident: str) -> str:
     """„DU/2026/507” → „Dz.U. 2026 poz. 507”."""
     cz = ident.split("/")
-    return f"Dz.U. {cz[1]} poz. {cz[2]}" if len(cz) == 3 and cz[0] == "DU" else ident
+    if len(cz) == 3 and cz[0] in ("DU", "MP"):
+        return f"{'Dz.U.' if cz[0] == 'DU' else 'M.P.'} {cz[1]} poz. {cz[2]}"
+    return ident
 
 
 def _data_pl(iso: str) -> str:
@@ -383,58 +402,57 @@ async def _sparql(zapytanie: str) -> list[dict]:
             for b in resp.json()["results"]["bindings"]]
 
 
-async def _wersja_eu(celex: str) -> dict:
-    """Ustala, z której wersji aktu UE cytować.
+async def _wersja_eu(celex: str, dzien: _dt.date | None = None) -> dict:
+    """Ustala, z której wersji aktu UE cytować — na dziś albo na wskazany dzień.
 
     CELEX 3… to tekst pierwotny z Dz.U. UE — bez późniejszych zmian (AI Act:
     brak art. 111 ust. 4 dodanego rozporządzeniem 2026/1744). Wersje
     skonsolidowane mają CELEX 0…-RRRRMMDD (data, od której obowiązuje dana
-    wersja). Bierzemy najnowszą obowiązującą dziś i osobno wypisujemy akty
-    zmieniające, które weszły w życie po jej dacie — konsolidacja bywa
+    wersja). Bierzemy najnowszą obowiązującą w danym dniu i osobno wypisujemy
+    akty zmieniające, które weszły w życie po jej dacie — konsolidacja bywa
     spóźniona względem zmian.
     """
+    dzien = dzien or _dt.date.today()
     teraz = time.time()
     if celex in _wersje_eu and teraz - _wersje_eu[celex][0] < _WERSJE_EU_TTL:
-        return _wersje_eu[celex][1]
-    dzis = _dt.date.today()
-    prefiks = "0" + celex[1:] + "-"
-    try:
-        kons = await _sparql(
-            "PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\n"
-            "SELECT DISTINCT ?celex WHERE { ?w cdm:resource_legal_id_celex ?celex . "
-            f'FILTER(STRSTARTS(STR(?celex), "{prefiks}")) }}')
-        zmiany = await _sparql(
-            "PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\n"
-            "SELECT DISTINCT ?celex ?eif WHERE { ?a cdm:resource_legal_amends_resource_legal ?b . "
-            f'?b cdm:resource_legal_id_celex ?bc . FILTER(STR(?bc) = "{celex}") '
-            "?a cdm:resource_legal_id_celex ?celex . "
-            "OPTIONAL { ?a cdm:resource_legal_date_entry-into-force ?eif } }")
-    except (httpx.HTTPError, KeyError, ValueError) as e:
-        logger.info("sparql celex=%s blad=%s", celex, type(e).__name__)
-        return {"celex": celex, "data": None, "blad": True, "zmieniajace": []}
-
-    daty = []
-    for k in kons:
-        m = re.fullmatch(re.escape(prefiks) + r"(\d{8})", k["celex"])
-        if m:
-            d = _dt.datetime.strptime(m.group(1), "%Y%m%d").date()
-            if d <= dzis:
-                daty.append((d, k["celex"]))
-    zmieniajace = []
-    for z in zmiany:
-        try:
-            eif = _dt.date.fromisoformat(z.get("eif", "")[:10])
-        except ValueError:
-            eif = None
-        zmieniajace.append((z["celex"], eif))
-    if daty:
-        data, wybrany = max(daty)
+        surowe = _wersje_eu[celex][1]
     else:
-        data, wybrany = None, celex
-    wersja = {"celex": wybrany, "data": data, "blad": False,
-              "zmieniajace": sorted(set(zmieniajace), key=lambda x: (x[1] or dzis, x[0]))}
-    _wersje_eu[celex] = (teraz, wersja)
-    return wersja
+        prefiks = "0" + celex[1:] + "-"
+        try:
+            kons = await _sparql(
+                "PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\n"
+                "SELECT DISTINCT ?celex WHERE { ?w cdm:resource_legal_id_celex ?celex . "
+                f'FILTER(STRSTARTS(STR(?celex), "{prefiks}")) }}')
+            zmiany = await _sparql(
+                "PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\n"
+                "SELECT DISTINCT ?celex ?eif WHERE { ?a cdm:resource_legal_amends_resource_legal ?b . "
+                f'?b cdm:resource_legal_id_celex ?bc . FILTER(STR(?bc) = "{celex}") '
+                "?a cdm:resource_legal_id_celex ?celex . "
+                "OPTIONAL { ?a cdm:resource_legal_date_entry-into-force ?eif } }")
+        except (httpx.HTTPError, KeyError, ValueError) as e:
+            logger.info("sparql celex=%s blad=%s", celex, type(e).__name__)
+            return {"celex": celex, "data": None, "blad": True, "zmieniajace": []}
+        wersje = []
+        for k in kons:
+            m = re.fullmatch(re.escape(prefiks) + r"(\d{8})", k["celex"])
+            if m:
+                wersje.append((_dt.datetime.strptime(m.group(1), "%Y%m%d").date(), k["celex"]))
+        zmieniajace = []
+        for z in zmiany:
+            try:
+                eif = _dt.date.fromisoformat(z.get("eif", "")[:10])
+            except ValueError:
+                eif = None
+            zmieniajace.append((z["celex"], eif))
+        surowe = {"wersje": sorted(set(wersje)),
+                  "zmieniajace": sorted(set(zmieniajace),
+                                        key=lambda x: (x[1] or _dt.date.max, x[0]))}
+        _wersje_eu[celex] = (teraz, surowe)
+    daty = [w for w in surowe["wersje"] if w[0] <= dzien]
+    data, wybrany = max(daty) if daty else (None, celex)
+    nastepna = next((d for d, _ in surowe["wersje"] if d > dzien), None)
+    return {"celex": wybrany, "data": data, "blad": False, "nastepna": nastepna,
+            "zmieniajace": surowe["zmieniajace"]}
 
 
 # znaczniki tekstu skonsolidowanego: ▼B / ►M1 … ◄ (B = akt podstawowy,
@@ -461,7 +479,8 @@ async def _fetch_eu(info: dict) -> str | None:
     treści. Blokada nie jest stała: na tym samym kliencie potrafi włączyć się
     w ciągu dnia, więc nie da się jej obejść retrajem ani nagłówkiem. CELLAR
     to interfejs maszynowy Urzędu Publikacji z negocjacją treści — ten sam
-    dokument, bez bramki dla przeglądarek. `info['celex']` może być CELEX-em
+    dokument, bez bramki dla przeglądarek (najpierw XHTML, potem HTML starego
+    formatu — jedyny tekst aktów z polskiego wydania specjalnego). `info['celex']` może być CELEX-em
     wersji skonsolidowanej (0…-RRRRMMDD).
     """
     key = f"EU:{info['celex']}"
@@ -470,8 +489,13 @@ async def _fetch_eu(info: dict) -> str | None:
 
     zrodla = (
         ("CELLAR",
-         f"http://publications.europa.eu/resource/celex/{info['celex']}",
+         f"http://publications.europa.eu/resource/celex/{_quote(info['celex'], safe='')}",
          {**_HEADERS, "Accept": "application/xhtml+xml", "Accept-Language": "pl"}),
+        # akty sprzed 1.05.2004 r. z polskiego wydania specjalnego nie mają XHTML,
+        # tylko HTML w starym formacie EUR-Lexu (pełny tekst polski) i PDF
+        ("CELLAR",
+         f"http://publications.europa.eu/resource/celex/{_quote(info['celex'], safe='')}",
+         {**_HEADERS, "Accept": "text/html", "Accept-Language": "pl"}),
         ("EUR-Lex",
          f"https://eur-lex.europa.eu/legal-content/PL/TXT/HTML/?uri=CELEX:{info['celex']}",
          _HEADERS),
@@ -483,8 +507,11 @@ async def _fetch_eu(info: dict) -> str | None:
                 resp = await c.get(url)
         except httpx.HTTPError:
             continue
-        # 202 = bramka WAF EUR-Lexu zwracająca stronę-wyzwanie zamiast aktu
-        if resp.status_code != 200 or len(resp.text) < 10_000:
+        # 202 = bramka WAF EUR-Lexu zwracająca stronę-wyzwanie zamiast aktu; próg długości
+        # tylko dla EUR-Lexu — CELLAR nie ma WAF-u, a krótkie akty (rejestracja nazwy,
+        # 6–7 tys. znaków) są prawdziwe
+        prog = 10_000 if nazwa == "EUR-Lex" else 1_000
+        if resp.status_code != 200 or len(resp.text) < prog:
             logger.info("zrodlo=%s celex=%s http=%s dlugosc=%s — probuje dalej",
                         nazwa, info["celex"], resp.status_code, len(resp.text))
             continue
@@ -499,8 +526,12 @@ async def _fetch_eu(info: dict) -> str | None:
 # „§ 1[1].”, rzadziej wprost „§ 1¹.”. Lookbehind (?<!\d\s) nie pozwala wziąć
 # samego indeksu („1.” w „§ 1 1.”) za początek jednostki.
 _IDX_SUP = "[¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]+"
+# Jednostka zaczyna się na początku tekstu albo po znaku kończącym zdanie lub punkt
+# („. ”, „; ”, „: ”, „) ”) — „3.” w odesłaniu „w ust. 2 i 3.” to nie ustęp 3 (Konstytucja
+# art. 55 ust. 1 urywał się na „w ust. 2 i”; zapytanie o ust. 3 mogło zacząć się w odesłaniu).
+_POCZATEK_JEDN = r'(?:^|(?<=[.;:)\]”"]\s))'
 _JEDN_USTEP_RE = re.compile(
-    rf'(?:§\s*)?(?<![\d\w])(?<!\d\s)\d+[a-z]{{0,2}}'
+    rf'{_POCZATEK_JEDN}(?:§\s*)?(?<![\d\w])(?<!\d\s)\d+[a-z]{{0,2}}'
     rf'(?:\s+\d+[a-z]?(?=\s?\.\s)|\s*\[\d+[a-z]?\]|{_IDX_SUP})?\s?\.\s')
 
 
@@ -521,7 +552,11 @@ def _cut_ustep(art_text: str, ustep: str) -> str | None:
         nr = rf'{re.escape(baza)}\.\s'
     # „(?<!Art\.\s)”: nagłówek „Art. 1.” nie jest ustępem 1 — bez tego „art. 1 ust. 1” aktu
     # o numeracji „Art. 1. 1. Nabycie…” (u.n.n.c.) oddawał samo „1.” (granica = następny ustęp)
-    m = re.search(rf'(?:§\s*)?(?<![\d\w])(?<!\d\s)(?<!Art\.\s){nr}', art_text)
+    m = re.search(rf'{_POCZATEK_JEDN}(?:§\s*)?(?<![\d\w])(?<!\d\s)(?<!Art\.\s){nr}', art_text)
+    if not m and baza == "1" and not idx:
+        # ust. 1 aktu UE stoi zaraz po tytule artykułu („Artykuł 28 Podmiot
+        # przetwarzający 1. Jeżeli…”), bez znaku przestankowego przed numerem
+        m = re.search(rf'(?:§\s*)?(?<![\d\w])(?<!\d\s)(?<!Art\.\s){nr}', art_text)
     if not m:
         return None
     ust_start = m.start()
@@ -545,7 +580,7 @@ def _wiarygodny(art_text: str) -> bool:
     body = re.sub(r'^(?:Art\.|§)\s*[\d\sa-zA-Z]+\.', '', art_text, count=1).strip()
     # Przepis uchylony albo skreślony to prawidłowa odpowiedź, nie śmieć —
     # użytkownik ma się dowiedzieć, że artykuł nie obowiązuje.
-    if re.match(r'^\(\s*(?:uchylon|skreślon|skreslon|pominięt|pominiet)\w*\s*\)', body, re.IGNORECASE):
+    if re.match(r'^\(\s*(?:uchylon|skreślon|skreslon|pominięt|pominiet|wygasł|wygasl|wygaśnięt|wygasniet)\w*\s*\)', body, re.IGNORECASE):
         return True
     if len(body) < _MIN_TRESC:
         return False
@@ -648,6 +683,8 @@ def _wybierz_po_sasiadach(text: str, art: str, kand: list) -> list:
 
 
 _UNIT_RE = re.compile(r'<div class="unit unit_arti[^"]*" id="([^"]*)" data-id="arti_([^"]+)"')
+# rozporządzenie: jednostką główną jest paragraf („para_N”), artykułów nie ma
+_UNIT_PARA_RE = re.compile(r'<div class="unit unit_para[^"]*" id="([^"]*)" data-id="para_([^"]+)"')
 _DIV_RE = re.compile(r'</?div\b[^>]*>', re.IGNORECASE)
 
 
@@ -667,6 +704,8 @@ def _koniec_div(raw_html: str, start: int) -> int:
 _ODNOSNIK_RE = re.compile(
     r'<a\b[^>]*class="[^"]*gloss-link[^"]*"[^>]*>\s*<sup>\s*(\d+)\s*\)\s*</sup>'
     r'\s*<span class="tooltip-text">(.*?)</span>\s*</a>', re.IGNORECASE | re.DOTALL)
+# numer odnośnika w <sup> — z dymkiem (w <a class="gloss-link">) albo goły
+_SUP_NR_RE = re.compile(r'<sup>\s*(\d+)\s*\)\s*</sup>', re.IGNORECASE)
 _PIERWSZY_ODNOSNIK_RE = re.compile(
     r'<a\b[^>]*class="[^"]*gloss-link[^"]*"[^>]*>\s*<sup>\s*(\d+)\s*\)\s*</sup>',
     re.IGNORECASE)
@@ -690,6 +729,69 @@ def _odnosniki(key: str, raw_html: str) -> dict[str, str]:
         mapa.setdefault(nr, _strip_html(tresc))
     _odn_cache[key] = mapa
     return mapa
+
+
+# Odnośnik przy ZDANIU, nie przy jednostce: „Zdanie pierwsze w tym brzmieniu obowiązuje
+# do wejścia w życie zmiany, o której mowa w odnośniku 6.” — t.j. drukuje wtedy oba
+# brzmienia zdania jedno po drugim w tym samym paragrafie (art. 505 k.p.k., Dz.U. 2026
+# poz. 490: „Odpis wyroku…” i „Kopię wyroku…”, nowe od 1.10.2029). Wybór brzmienia działa
+# na poziomie jednostek, nie zdań, więc taki tekst byłby oddany sklejony (#13).
+_ZDANIE_DO_ZMIANY_RE = re.compile(
+    r'(?i)^\s*zdani\w*\s+(\w+)\b.*?\bw tym brzmieniu obowiązuj\w*\s+do\s+(?:dnia\s+)?wejścia'
+    r'.*?odnośniku\s+(\d+)')
+
+
+def _wybierz_zdania_html(fragment: str, mapa: dict[str, str], dzis: _dt.date,
+                        uwagi: list[str]) -> tuple[str, set[str]]:
+    """Jak pdf_tj._wybierz_zdania, na HTML ELI: nowe brzmienie zdania (od początku
+    odnośnika A do końca odnośnika B) wycinane, gdy jeszcze nie obowiązuje.
+    Odnośnik B bywa gołym „<SUP>157)</SUP>” bez dymka — źródło linkuje treść
+    przypisu tylko przy pierwszym użyciu (art. 505 k.p.k., t.j. 2024/37).
+    Zwraca fragment i numery rozstrzygniętych odnośników A."""
+    ok: set[str] = set()
+    zamkniecie = re.compile(r'</a\s*>', re.IGNORECASE)
+    for m in list(_PIERWSZY_ODNOSNIK_RE.finditer(fragment))[::-1]:
+        z = _ZDANIE_DO_ZMIANY_RE.search(mapa.get(m.group(1)) or "")
+        if not z:
+            continue
+        koniec_a = zamkniecie.search(fragment, m.end())
+        if not koniec_a:
+            continue
+        nast = _SUP_NR_RE.search(fragment, koniec_a.end())  # następny odnośnik: z dymkiem albo goły
+        if not nast or nast.group(1) != z.group(2):
+            continue
+        d = _data_wejscia(mapa, z.group(2))
+        if d is None or d <= dzis:
+            continue
+        # Odnośnik ELI z dymkiem to <a class="gloss-link"><sup>N)</sup><span tooltip>…</span></A>,
+        # a _strip_html usuwa go w całości do najbliższego </a> — cięcie w środku odnośnika
+        # zjadało obowiązującą treść za nim (przegląd Astry, 28.10.2026).
+        if re.search(r'<a\b[^>]*>\s*$', fragment[:nast.start()], re.IGNORECASE):
+            koniec = zamkniecie.search(fragment, nast.end())
+            if not koniec:
+                continue
+            kon = koniec.end()
+        else:
+            kon = nast.end()
+        fragment = fragment[:m.start()] + " " + fragment[kon:]
+        ok.add(m.group(1))
+        uwagi.append(f"⚠ Zdanie {z.group(1)}: tekst jednolity drukuje dwa brzmienia; powyżej "
+                     f"obowiązujące, nowe wchodzi w życie {d:%d.%m.%Y}.")
+    return fragment, ok
+
+
+def _zdania_dwa_brzmienia(mapa: dict[str, str], numery: list[str]) -> list[str]:
+    """Opisy zdań wydrukowanych w dwóch brzmieniach (puste, gdy takich nie ma)."""
+    out = []
+    for nr in dict.fromkeys(numery):
+        m = _ZDANIE_DO_ZMIANY_RE.search(mapa.get(nr) or "")
+        if not m:
+            continue
+        d = _data_wejscia(mapa, m.group(2))
+        out.append(f"zdanie {m.group(1)} wydrukowane w dwóch brzmieniach (odnośniki {nr} i "
+                   f"{m.group(2)}; nowe " + (f"od {d:%d.%m.%Y}" if d else "z datą nieodczytaną")
+                   + ") — narzędzie nie wybiera brzmienia zdania")
+    return out
 
 
 def _data_wejscia(mapa: dict[str, str], nr: str, krok: int = 0) -> _dt.date | None:
@@ -895,7 +997,8 @@ def _jednostki_html(key: str, raw_html: str) -> list[tuple[str, str, _dt.date | 
     mapa = _odnosniki(key, raw_html)
     dzis = _dzis()
     out = []
-    for m in _UNIT_RE.finditer(raw_html):
+    jedn_re = _UNIT_RE if 'class="unit unit_arti' in raw_html else _UNIT_PARA_RE
+    for m in jedn_re.finditer(raw_html):
         if 'pass_' in m.group(1):
             continue
         fragment = raw_html[m.start():_koniec_div(raw_html, m.start())]
@@ -903,6 +1006,13 @@ def _jednostki_html(key: str, raw_html: str) -> list[tuple[str, str, _dt.date | 
         przyszle = _jeszcze_nie(mapa, _wlasny_odnosnik_html(fragment, 0, len(fragment)), dzis)
         uwagi: list[str] = []
         fragment = _wybierz_podjednostki_html(fragment, mapa, dzis, uwagi)
+        fragment, _ = _wybierz_zdania_html(fragment, mapa, dzis, uwagi)
+        # tylko odnośniki, które ZOSTAŁY we fragmencie: rozstrzygnięte wystąpienie znika
+        # razem z nowym brzmieniem, nierozstrzygnięte (inne wystąpienie tego samego
+        # odnośnika) nadal daje odmowę
+        zdania = _zdania_dwa_brzmienia(mapa, _PIERWSZY_ODNOSNIK_RE.findall(fragment))
+        if zdania:
+            uwagi += [NIEJEDNOZNACZNE] + zdania
         # „arti_131_1_a” (t.j. 2024) i „arti_131_1a” to ten sam art. 131¹ᵃ — klucz jak
         # w _kanon_art; inaczej artykuł z literą w indeksie szedł ścieżką zapasową,
         # która nie sprawdza dat wejścia w życie (#11)
@@ -937,6 +1047,10 @@ def _napraw_zlepki(key: str, jedn: list[tuple]) -> list[tuple]:
     dokładnie między sąsiadami — na 5804 artykułach dwunastu aktów taki
     przypadek jest jeden, więc warunek jest wąski, a nie zgadywanie.
     """
+    # akty numerujące artykuły cyframi rzymskimi („Art. I.” — przepisy wprowadzające
+    # k.p., DU/1974/142): nie ma tu czego naprawiać, a int() by się wywrócił
+    if any(not re.match(r'\d', n) for n, *_ in jedn):
+        return jedn
     bazy = [int(re.match(r'(\d+)', n).group(1)) for n, *_ in jedn]
     for i in range(1, len(jedn) - 1):
         if bazy[i - 1] < bazy[i] < bazy[i + 1]:
@@ -1057,8 +1171,13 @@ def extract_pl_article(text: str, art: str, ustep: str | None) -> str | None:
     kand = []
     # Granica końca musi być jednostką TEJ SAMEJ rangi co początek: artykuł
     # kończy się na następnym artykule, nie na własnym paragrafie.
-    for prefix, granica in ((rf'Art\.\s*{frag}\s*\.', r'\bArt\.\s*\d+'),
-                            (rf'§\s*{frag}\s*\.', r'§\s*\d+')):
+    # „§ N” jako jednostka główna tylko w tekście bez nagłówków „Art.” — inaczej
+    # „art. 1” aktu numerowanego rzymsko (DU/1974/142: „Art. I.”) trafiał w „§ 1.”
+    # cudzego artykułu
+    wzorce = [(rf'Art\.\s*{frag}\s*\.', r'\bArt\.\s*\d+')]
+    if not re.search(r'\bArt\.\s*(?:\d|[IVXLC]+\s*\.)', text):
+        wzorce.append((rf'§\s*{frag}\s*\.', r'§\s*\d+'))
+    for prefix, granica in wzorce:
         for m in re.finditer(prefix, text):
             nxt = re.search(granica, text[m.end():])
             end = m.end() + nxt.start() if nxt else min(m.start() + 4000, len(text))
@@ -1091,16 +1210,19 @@ def extract_pl_article(text: str, art: str, ustep: str | None) -> str | None:
 # Granice artykułu w akcie UE poza następnym „Artykuł N": nagłówki struktury
 # (ROZDZIAŁ/SEKCJA/TYTUŁ/ZAŁĄCZNIK — wielkie litery, żeby „tytuł prawny" w treści
 # nie ucinał) i formuła końcowa aktu przed podpisami i przypisami.
-_EU_BREAK = r'\b(?:ROZDZIAŁ|SEKCJA|TYTUŁ|ZAŁĄCZNIK)\b|\bSporządzono w\b'
+_EU_BREAK = r'\b(?:ROZDZIAŁ|SEKCJA|TYTUŁ|ZAŁĄCZNIK|PROTOKÓŁ|PROTOKOŁY|DEKLARACJE)\b|\bSporządzono w\b'
+# nagłówek artykułu aktu UE: „Artykuł 101”, nie odesłanie „(dawny artykuł 81 TWE)”
+# ani „artykuł 5” w tekście — wielka litera, bez „dawny ” i nawiasu przed
+_NAGLOWEK_ART_EU = r'(?<!dawny )(?<!\()\bArtykuł\s+'
 
 
 def extract_eu_article(text: str, art: str, ustep: str | None) -> str | None:
-    m = re.search(rf'\bArtykuł\s+{re.escape(art)}\b', text, re.IGNORECASE)
+    m = re.search(rf'{_NAGLOWEK_ART_EU}{re.escape(art)}(?![\w])', text)
     if not m:
         return None
     rest = text[m.end():]
     ends = [x.start() for x in (
-        re.search(r'\bArtykuł\s+\d+\b', rest, re.IGNORECASE),
+        re.search(rf'{_NAGLOWEK_ART_EU}\d+[a-z]?(?![\w])', rest),
         re.search(_EU_BREAK, rest),
     ) if x]
     end = m.end() + min(ends) if ends else min(m.start() + 5000, len(text))
@@ -1163,16 +1285,78 @@ def _wybierz_brzmienie(trafienia: list, dzis: _dt.date) -> tuple[int, bool]:
     return wybor, nieznane
 
 
+async def _odpowiedz_tekst_u(info: dict, art: str, ustep: str | None, ref: str) -> str:
+    """Akt bez tekstu jednolitego w Dz.U., z tekstem ujednoliconym Kancelarii Sejmu
+    w ELI (Konstytucja). Tekst nieurzędowy: kontrola warstwy tekstowej PDF i sprawdzenie,
+    że podstawa opracowania (nagłówek PDF) wymienia każdy akt zmieniający z ELI."""
+    from legal_cite import pdf_tj
+    ident = f"{info['pub']}/{info['year']}/{info['pos']}"
+    url_pdf = f"https://api.sejm.gov.pl/eli/acts/{ident}/text/U/{info['tekst_u']}"
+    if not pdf_tj.konwerter_dostepny():
+        return f"❌ {ref} {info['name']}: konwerter eli2md nie jest zainstalowany po stronie serwera"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=30, headers=_HEADERS) as c:
+        meta = (await c.get(f"https://api.sejm.gov.pl/eli/acts/{ident}")).json()
+    try:
+        od = await pdf_tj.odczyt(ident, meta, plik_u=info["tekst_u"])
+    except Exception as e:  # sieć, uszkodzony PDF, błąd konwertera
+        logger.warning("odczyt tekstu U %s blad=%s", ident, type(e).__name__)
+        return (f"❌ {ref} {info['name']}: nie udało się pobrać lub skonwertować tekstu "
+                f"ujednoliconego ({type(e).__name__}). Sprawdź: {url_pdf}")
+    klucz = _kanon_art(art)
+    trafienia = od.znajdz(klucz) if klucz else []
+    if not trafienia:
+        return f"❌ {ref} nie znaleziony w {info['name']}. Sprawdź numer artykułu."
+    jedn = trafienia[0]
+    w = pdf_tj.wiernosc_pdftotext(jedn, od.raw_tok, od.wyjasnienia) if od.raw_tok else None
+    if w is None or not w.ok:
+        return (f"❌ {ref} {info['name']}: odczyt tekstu ujednoliconego nie przeszedł kontroli "
+                f"warstwy tekstowej PDF ({w.powod if w else 'brak pdftotext'}). Sprawdź: {url_pdf}")
+    tekst = jedn.czysty()
+    if ustep:
+        tekst = _cut_ustep(tekst, ustep)
+        if not tekst:
+            return f"❌ {ref} nie znaleziony w {info['name']}. Sprawdź numer ustępu."
+    zmieniajace = sorted(((e.get("id") or "?", e.get("date") or "")
+                          for e in (meta.get("references") or {}).get("Akty zmieniające", [])),
+                         key=lambda x: (x[1], x[0]))
+    podstawa = od.raw_tok[:400]  # nagłówek „Opracowano na podstawie: Dz. U. … poz. …”
+    brak = [i for i, _ in zmieniajace if i.split("/")[-1] not in podstawa]
+    lista = ", ".join(f"{_adres_dz_u(i)} ({_data_pl(d)})" for i, d in zmieniajace) or "brak"
+    if brak:
+        aktualnosc = (f"nieustalona — podstawa opracowania tekstu ujednoliconego nie wymienia: "
+                      f"{', '.join(_adres_dz_u(i) for i in brak)}")
+        kod = "nieustalona_akt_zmieniajacy_poza_tekstem_ujednoliconym"
+    else:
+        aktualnosc = (f"wg wykazu API ELI akty zmieniające ({lista}) są uwzględnione w podstawie "
+                      f"opracowania tekstu ujednoliconego")
+        kod = "potwierdzona_wg_wykazu_eli"
+    return (f"📄 **{info['name']}**, {ref}\n"
+            f"(źródło: api.sejm.gov.pl, tekst ujednolicony Kancelarii Sejmu — NIEURZĘDOWY; "
+            f"wiążący jest tekst w Dz.U. 1997 nr 78 poz. 483 i aktach zmieniających; "
+            f"odczyt {od.konwerter}, kontrola pdftotext: zaliczona; PDF: {url_pdf})\n"
+            f"Aktualność: {aktualnosc}\n\n{tekst}\n\n"
+            f"[dla modelu] zrodlo=tekst_ujednolicony_kancelarii_sejmu; aktualnosc={kod}; "
+            f"cytuj_jako=„{info['name']}, tekst ujednolicony Kancelarii Sejmu (nieurzędowy)”; "
+            f"nie_nazywaj_tekstem_urzedowym=tak")
+
+
 async def _odpowiedz_pl(info: dict, art: str, ustep: str | None, ref: str) -> str:
     """Brzmienie przepisu PL. Najpierw WERSJA, potem format: podstawą jest
     najnowszy tekst jednolity. Gdy API daje go w HTML — ścieżka urzędowego
     HTML. Gdy tylko w PDF — nieurzędowy odczyt PDF z kontrolami (pdf_tj).
     Starszy HTML sam w sobie nie jest odpowiedzią na pytanie o aktualne
     brzmienie, więc przy odmowie nie jest podawany."""
+    if info.get("tekst_u"):
+        return await _odpowiedz_tekst_u(info, art, ustep, ref)
     tj = await _teksty_jednolite(info)
     if not tj:
         return f"❌ Nie udało się pobrać metadanych {info['name']} z api.sejm.gov.pl"
     najnowszy = tj[0]
+    if najnowszy.get("html_awaria") and najnowszy["meta"].get("textPDF"):
+        # Awaria HTML ELI (wszystkie text.html → 500, np. 26.10.2026), a ten sam t.j.
+        # jest w PDF: odczyt PDF z kontrolą warstwy tekstowej, z jawną adnotacją,
+        # zamiast odmowy dla całego aktu.
+        return await _odpowiedz_pdf(info, tj, art, ustep, ref)
     if najnowszy.get("html_awaria"):
         return (f"❌ {ref} {info['name']}: API ELI Sejmu nie oddaje teraz tekstu HTML "
                 f"najnowszego tekstu jednolitego ({najnowszy['id']}) — awaria po stronie "
@@ -1193,6 +1377,10 @@ async def _odpowiedz_pl(info: dict, art: str, ustep: str | None, ref: str) -> st
             return _odmowa_przyszly(
                 info, ref, najnowszy["meta"].get("displayAddress") or najnowszy["id"],
                 f"https://api.sejm.gov.pl/eli/acts/{najnowszy['id']}/text.pdf", e.data, e.dodany)
+        jedn_html = _jednostki_html(key, raw) if raw else []
+        if result is None and jedn_html and not any(re.match(r'\d', n) for n, *_ in jedn_html):
+            return (f"❌ {ref} {info['name']}: akt numeruje artykuły cyframi rzymskimi "
+                    f"(„Art. I.”, „Art. II.”) — takie numery nie są jeszcze obsługiwane.")
         if result is None and not (raw and _kanon_art(art) and any(
                 n == _kanon_art(art) for n, *_ in _jednostki_html(key, raw))):
             # ścieżka zapasowa (regex po tekście) tylko, gdy struktura źródła nie zna
@@ -1286,6 +1474,7 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
 
     # kontrola 1: starszy urzędowy HTML
     rel = pdf_tj.porownaj_z_html(jedn, html_teksty)
+    awaria_html = False
     zmieniajace = najnowszy.get("zmieniajace") or []
     # kontrola 2: warstwa tekstowa PDF drugim czytnikiem
     if od.raw_tok:
@@ -1325,17 +1514,19 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
                                    starszy_id)
             opis_html = f"różne od t.j. {starszy_id} (HTML); {wyjasnienie}"
         else:
-            awaria_html = any(w.get("html_awaria") for w in tj)
-            if awaria_html and not starszy_id:
-                return _odmowa_pdf(info, ref, ident, adres, url_pdf,
-                                   "API ELI nie oddaje teraz starszego t.j. w HTML (awaria "
-                                   "api.sejm.gov.pl), więc nie da się wykonać porównania",
-                                   None)
-            opis_html = (f"artykułu nie ma w t.j. {starszy_id} (HTML) — dodany później"
+            awaria_html = any(w.get("html_awaria") for w in tj) and not starszy_id
+            # Tryb awaryjny (decyzja 27.10.2026): przy awarii HTML ELI porównania ze
+            # starszym t.j. nie da się wykonać, ale kontrola warstwy tekstowej PDF
+            # (zaliczona — inaczej odmowa wyżej) zostaje; wynik jawnie oznaczony.
+            opis_html = ("NIEWYKONANE — API ELI nie oddaje teraz HTML (awaria "
+                         "api.sejm.gov.pl); odczyt potwierdzony tylko warstwą tekstową PDF"
+                         if awaria_html else
+                         f"artykułu nie ma w t.j. {starszy_id} (HTML) — dodany później"
                          if starszy_id else "brak starszego t.j. w HTML do porównania")
         tekst, ile = pdf_tj.napraw_sklejki(jedn.czysty(), slownik)
         zrodlo = "nieurzedowy_odczyt_pdf"
-        wiernosc = "zaliczona_pdftotext"
+        wiernosc = ("zaliczona_pdftotext_bez_porownania_html_awaria_eli"
+                    if awaria_html else "zaliczona_pdftotext")
         naglowek = (f"(źródło: api.sejm.gov.pl, t.j. {adres} z {od.data_tj} — tylko PDF)\n"
                     f"⚠ NIEURZĘDOWY ODCZYT z urzędowego PDF: {od.konwerter}; "
                     f"PDF sha256 {od.sha256[:16]}…; wiążący jest PDF: {url_pdf}\n"
@@ -1377,11 +1568,453 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
             f"{'nie_dotyczy' if zrodlo == 'urzedowy_html' else 'tak'}")
 
 
-async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str) -> str:
-    """Artykuł aktu UE z najnowszej obowiązującej wersji skonsolidowanej, a gdy
-    jej nie ma — z tekstu pierwotnego, z jawną informacją o zmianach."""
-    dzis = _dt.date.today()
-    wersja = await _wersja_eu(info["celex"])
+# --- Dowolna ustawa po adresie Dz.U. (bez słownika) ---
+# „Dz.U. 2024 poz. 1061”, „Dz. U. z 2024 r. poz. 1061”, „Dz.U. 2018 nr 12 poz. 34”, „DU/2024/1061”.
+# Adres tekstu jednolitego (obwieszczenie) jest zamieniany na akt, którego dotyczy
+# („Tekst jednolity dla aktu” w ELI) — silnik pracuje na akcie pierwotnym.
+_ADRES_DZU_RE = re.compile(
+    r'(?i)\b(?P<pub>Dz\.?\s*U|M\.?\s*P)\.?\s*(?:z\s*)?(?P<rok>\d{4})\s*(?:r\.)?\s*,?\s*(?:nr\s*\d+\s*,?\s*)?'
+    r'poz\.?\s*(?P<poz>\d+)'
+    r'|\b(?P<pub2>DU|MP)/(?P<rok2>\d{4})/(?P<poz2>\d+)\b')
+# akty czytane po adresie; umowy międzynarodowe ELI drukuje dwujęzycznie w dwóch kolumnach
+# (skan EKPCz po konwersji to przemieszane kolumny PL/EN) — odmowa zamiast niewiarygodnego odczytu
+_TYPY_Z_ADRESU = ("Ustawa", "Rozporządzenie", "Uchwała", "Zarządzenie", "Regulamin")
+_TYPY_UMOWY = ("Konwencja", "Umowa międzynarodowa", "Umowa", "Protokół", "Traktat", "Porozumienie", "Karta")
+_akty_z_adresu: dict[str, tuple[float, dict | str]] = {}
+
+
+async def _akt_z_adresu(tekst: str) -> dict | str | None:
+    """Słownik aktu (jak w PL_ACTS) dla adresu Dz.U. w tekście, komunikat odmowy
+    (str) albo None, gdy w tekście nie ma adresu."""
+    m = _ADRES_DZU_RE.search(tekst or "")
+    if not m:
+        return None
+    if m.group("rok"):
+        pub = "DU" if m.group("pub").lower().startswith("d") else "MP"
+        rok, poz = m.group("rok"), m.group("poz")
+    else:
+        pub, rok, poz = m.group("pub2").upper(), m.group("rok2"), m.group("poz2")
+    ident = klucz = f"{pub}/{rok}/{poz}"
+    if klucz in _akty_z_adresu and time.time() - _akty_z_adresu[klucz][0] < _KATALOG_TTL:
+        return _akty_z_adresu[klucz][1]
+    base = "https://api.sejm.gov.pl/eli/acts"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=25, headers=_HEADERS) as c:
+        r = await c.get(f"{base}/{ident}")
+        if r.status_code == 404:
+            return (f"❌ W {'Dzienniku Ustaw' if pub == 'DU' else 'Monitorze Polskim'} nie ma pozycji "
+                    f"{_adres_dz_u(ident)} (API ELI: 404).")
+        r.raise_for_status()
+        meta = r.json()
+        dla = (meta.get("references") or {}).get("Tekst jednolity dla aktu") or []
+        if dla and dla[0].get("id"):
+            ident = dla[0]["id"]
+            r = await c.get(f"{base}/{ident}")
+            r.raise_for_status()
+            meta = r.json()
+    if meta.get("type") in _TYPY_UMOWY:
+        wynik = (f"❌ {_adres_dz_u(ident)} to {(meta.get('type') or 'akt').lower()} "
+                 f"({(meta.get('title') or '')[:100]}). Umowy międzynarodowe są w ELI tylko jako PDF "
+                 f"drukowany dwujęzycznie w dwóch kolumnach — odczyt nie jest wiarygodny, więc narzędzie "
+                 f"go nie podaje. Wiążący jest PDF: https://api.sejm.gov.pl/eli/acts/{ident}/text.pdf")
+    elif meta.get("type") not in _TYPY_Z_ADRESU:
+        wynik = (f"❌ {_adres_dz_u(ident)} to {(meta.get('type') or 'akt').lower()}. Po adresie "
+                 f"Dz.U. albo M.P. narzędzie obsługuje ustawy, rozporządzenia, uchwały, zarządzenia "
+                 f"i regulaminy.")
+    elif (meta.get("entryIntoForce") or "") > _dt.date.today().isoformat() \
+            or "oczekuj" in (meta.get("status") or ""):
+        wynik = (f"❌ {_adres_dz_u(ident)} ({meta.get('title', '')[:120]}) jeszcze nie weszła "
+                 f"w życie (wg ELI: {meta.get('entryIntoForce') or meta.get('status')}) — narzędzie "
+                 f"podaje brzmienie obowiązujących ustaw.")
+    elif meta.get("status") in ("uchylony", "wygaśnięcie aktu", "akt jednorazowy"):
+        wynik = (f"❌ {_adres_dz_u(ident)} ({meta.get('title', '')[:120]}) ma w ELI status "
+                 f"„{meta.get('status')}” — narzędzie podaje brzmienie obowiązujących ustaw.")
+    else:
+        pub, rok, poz = ident.split("/")
+        tytul = re.sub(r'\s+', ' ', meta.get("title") or ident).strip().rstrip('.')
+        wynik = dict(pub=pub, year=int(rok), pos=int(poz), name=tytul)
+    _akty_z_adresu[klucz] = (time.time(), wynik)
+    return wynik
+
+
+# --- Ustawa po tytule (katalog z API ELI) ---
+# „ustawy o ochronie konkurencji i konsumentów”, „Prawo bankowe”: katalog obowiązujących
+# ustaw merytorycznych (bez nowelizujących, ratyfikacyjnych, budżetowych) pobierany
+# z wyszukiwarki ELI raz na dobę. Dopasowanie dokładne po przedmiocie albo — dla form
+# odmienionych („Prawa bankowego”) — po rdzeniach wyrazów, wyłącznie przy jednym
+# trafieniu; inaczej odmowa z listą kandydatów. Nigdy nie zgadujemy aktu.
+_katalog: tuple[float, list[dict]] | None = None
+_KATALOG_TTL = 24 * 3600
+_NIEMERYTORYCZNE = ("o zmianie", "o zmianach", "zmieniająca", "ratyfikacji", "ustawa budżetowa")
+
+
+async def _katalog_ustaw() -> list[dict]:
+    global _katalog
+    if _katalog and time.time() - _katalog[0] < _KATALOG_TTL:
+        return _katalog[1]
+    out, off = [], 0
+    async with httpx.AsyncClient(timeout=60, headers=_HEADERS) as c:
+        while True:
+            r = await c.get("https://api.sejm.gov.pl/eli/acts/search", params={
+                "publisher": "DU", "type": "Ustawa", "inForce": "1", "limit": 500, "offset": off})
+            r.raise_for_status()
+            it = r.json().get("items", [])
+            out += [x for x in it
+                    if not any(n in (x.get("title") or "").lower() for n in _NIEMERYTORYCZNE)
+                    and x.get("status") in ("akt posiada tekst jednolity", "obowiązujący")]
+            if len(it) < 500:
+                break
+            off += 500
+    _katalog = (time.time(), out)
+    return out
+
+
+def _przedmiot(tytul: str) -> str:
+    """„Ustawa z dnia 16 lutego 2007 r. o ochronie konkurencji i konsumentów” →
+    „o ochronie konkurencji i konsumentów”; „… r. - Prawo bankowe” → „prawo bankowe”;
+    „ustawy o ochronie…” (z cytatu) → „o ochronie…”."""
+    t = re.sub(r'\s+', ' ', tytul or '').strip().lower().rstrip('.')
+    t = re.sub(r'^ustaw\w*\s*', '', t)
+    t = re.sub(r'^z\s+dnia\s+\d{1,2}\s+\S+\s+\d{4}\s*r\.?\s*', '', t)
+    return re.sub(r'^[-–]\s*', '', t).strip()
+
+
+def _rdzenie(t: str) -> tuple[str, ...]:
+    return tuple(w[:4] for w in re.findall(r'\w+', t) if len(w) >= 3)
+
+
+def _wyrazy(t: str) -> list[str]:
+    return [w for w in re.findall(r'\w+', t) if len(w) >= 3]
+
+
+def _ta_sama_odmiana(a: str, b: str) -> bool:
+    """Ten sam przedmiot w innym przypadku („prawa bankowego” / „prawo bankowe”):
+    wyrazy parami różnią się najwyżej końcówką (do 3 liter). Czteroliterowy
+    prefiks sam nie wystarcza — „o kredycie konsolidacyjnym” to nie „o kredycie
+    konsumenckim” (przegląd Astry, 28.10.2026)."""
+    wa, wb = _wyrazy(a), _wyrazy(b)
+    if len(wa) != len(wb) or len(wa) < 2:
+        return False
+    for x, y in zip(wa, wb):
+        n = 0
+        while n < min(len(x), len(y)) and x[n] == y[n]:
+            n += 1
+        if n < max(4, min(len(x), len(y)) - 3):
+            return False
+    return True
+
+
+async def _akt_z_tytulu(tekst: str) -> dict | str | None:
+    """Słownik aktu dla tytułu ustawy, komunikat odmowy (str) albo None, gdy tekst
+    nie wygląda na tytuł (np. nieznany skrót)."""
+    q = _przedmiot(tekst)
+    if len(q) < 8 or not (q.startswith("o ") or " " in q):
+        return None
+    kat = await _katalog_ustaw()
+    # data z cytatu („ustawy z dnia 29 sierpnia 1997 r. o ochronie danych osobowych”)
+    # rozstrzyga: ten sam przedmiot ma też ustawa z 2018 r. — bez filtra trafilibyśmy w nią
+    data = re.search(r'z\s+dnia\s+(\d{1,2}\s+\S+\s+\d{4})', tekst or "", re.IGNORECASE)
+    if data:
+        dz = re.sub(r'\s+', ' ', data.group(1)).lower()
+        kat = [x for x in kat
+               if re.search(rf'z dnia (?<!\d){re.escape(dz)}\b', re.sub(r'\s+', ' ', (x.get("title") or "")).lower())]
+        if not kat:
+            return (f"❌ Wśród obowiązujących ustaw nie ma ustawy z dnia {data.group(1)} r. o tym "
+                    f"przedmiocie („{tekst}”) — mogła zostać uchylona. Sprawdź adres Dz.U.; "
+                    f"narzędzie podaje brzmienie obowiązujących ustaw.")
+    dokladne = [x for x in kat if _przedmiot(x.get("title")) == q]
+    if not dokladne:
+        dokladne = [x for x in kat if _ta_sama_odmiana(q, _przedmiot(x.get("title")))]
+    if not dokladne and data:
+        return (f"❌ Wśród obowiązujących ustaw nie ma ustawy z dnia {data.group(1)} r. o tym "
+                f"przedmiocie („{tekst}”) — mogła zostać uchylona. Sprawdź adres Dz.U.; "
+                f"narzędzie podaje brzmienie obowiązujących ustaw.")
+    if len(dokladne) == 1:
+        x = dokladne[0]
+        return dict(pub="DU", year=x["year"], pos=x["pos"],
+                    name=re.sub(r'\s+', ' ', x.get("title") or "").strip().rstrip('.'))
+    if len(dokladne) > 1:
+        kand = dokladne
+    else:
+        rq = set(_rdzenie(q))
+        kand = sorted((x for x in kat if rq & set(_rdzenie(_przedmiot(x.get("title"))))),
+                      key=lambda x: -len(rq & set(_rdzenie(_przedmiot(x.get("title"))))))[:5]
+        if not kand:
+            return None
+    lista = "; ".join(f"{(x.get('title') or '')[:110]} — Dz.U. {x['year']} poz. {x['pos']}" for x in kand[:5])
+    return (f"❌ Nie da się jednoznacznie ustalić ustawy dla „{tekst}”. Kandydaci: {lista}. "
+            f"Wskaż akt adresem Dz.U., np. 'art. 1 Dz.U. {kand[0]['year']} poz. {kand[0]['pos']}'.")
+
+
+# --- Rozporządzenie po tytule (wyszukiwarka ELI) ---
+# „rozporządzenia Ministra Sprawiedliwości z dnia 22 października 2015 r. w sprawie opłat
+# za czynności adwokackie”. Obowiązujących rozporządzeń jest ponad 20 tys., więc zamiast
+# katalogu pytamy wyszukiwarkę ELI fragmentem tytułu („w sprawie …”). Przechodzi tylko
+# rozporządzenie o identycznym przedmiocie, nie zmieniające; data i organ z cytatu,
+# jeśli są, muszą się zgadzać. Kilka obowiązujących trafień — odmowa z kandydatami.
+_MIES_PREFIKSY = ("stycz", "lut", "mar", "kwie", "maj", "czerw", "lip", "sierp", "wrze", "paźdz", "listop", "grud")
+_ROZP_RE = re.compile(r'^rozporządze\w*\s+(?P<organ>.*?)\s*(?:z\s+dnia\s+(?P<dzien>\d{1,2})\s+(?P<mies>\S+)\s+'
+                      r'(?P<rok>\d{4})\s*r?\.?\s*)?w\s+sprawie\s+(?P<przedmiot>.+)$', re.IGNORECASE)
+_rozporzadzenia: dict[str, tuple[float, dict | str | None]] = {}
+
+
+def _norm_tyt(t: str) -> str:
+    return re.sub(r'[\s„”"«».,;:]+', ' ', (t or "").lower()).strip()
+
+
+def _data_tytulu(dzien: str, mies: str, rok: str) -> tuple[int, int, int] | None:
+    m = next((i + 1 for i, p in enumerate(_MIES_PREFIKSY) if mies.lower().startswith(p)), None)
+    return (int(rok), m, int(dzien)) if m else None
+
+
+async def _rozporzadzenie_z_tytulu(tekst: str) -> dict | str | None:
+    t = re.sub(r'\s+', ' ', tekst or "").strip().rstrip('.')
+    m = _ROZP_RE.match(t)
+    if not m:
+        return None
+    klucz = t.lower()
+    if klucz in _rozporzadzenia and time.time() - _rozporzadzenia[klucz][0] < _KATALOG_TTL:
+        return _rozporzadzenia[klucz][1]
+    przedmiot = _norm_tyt(re.split(r'\s*\(Dz\.\s*U\.', m.group("przedmiot"))[0])
+    data = m.group("rok") and _data_tytulu(m.group("dzien"), m.group("mies"), m.group("rok"))
+    organ = [w[:5] for w in _norm_tyt(m.group("organ")).split() if len(w) > 2]
+    # do wyszukiwarki tylko początek przedmiotu bez znaków specjalnych („1,5%” — % działa
+    # w ELI jak symbol wieloznaczny i zapytanie nie trafia); pełne porównanie niżej
+    zapytanie = re.split(r'[^\w\s]', m.group("przedmiot"))[0].strip()[:150]
+    if len(zapytanie) < 12:
+        zapytanie = " ".join(w for w in m.group("przedmiot").split() if w.isalpha())[:150]
+    items, off = [], 0
+    async with httpx.AsyncClient(timeout=60, headers=_HEADERS) as c:
+        while True:
+            r = await c.get("https://api.sejm.gov.pl/eli/acts/search", params={
+                "publisher": "DU", "type": "Rozporządzenie", "title": zapytanie,
+                "limit": 500, "offset": off})
+            r.raise_for_status()
+            it = r.json().get("items", [])
+            items += it
+            if len(it) < 500 or off > 5000:
+                break
+            off += 500
+    pasuje = []
+    for x in items:
+        tyt = re.sub(r'\s+', ' ', x.get("title") or "").strip()
+        mt = re.match(r'Rozporządzenie\s+(?P<organ>.*?)\s+z dnia\s+(?P<dzien>\d{1,2})\s+(?P<mies>\S+)\s+'
+                      r'(?P<rok>\d{4})\s*r\.\s*w sprawie\s+(?P<przedmiot>.+)$', tyt.rstrip('.'))
+        if not mt or _norm_tyt(mt.group("przedmiot")) != przedmiot:
+            continue
+        if data and _data_tytulu(mt.group("dzien"), mt.group("mies"), mt.group("rok")) != data:
+            continue
+        organ_x = [w[:5] for w in _norm_tyt(mt.group("organ")).split() if len(w) > 2]
+        if organ and organ != organ_x:
+            continue
+        pasuje.append(x)
+    obow = [x for x in pasuje if x.get("inForce") == "IN_FORCE" or x.get("status") in (
+        "obowiązujący", "akt posiada tekst jednolity")]
+    if len(obow) == 1:
+        x = obow[0]
+        wynik = await _akt_z_adresu(f"DU/{x['year']}/{x['pos']}")
+    elif len(obow) > 1:
+        lista = "; ".join(f"{x['title'][:120]} — Dz.U. {x['year']} poz. {x['pos']}" for x in obow[:5])
+        wynik = (f"❌ Kilka obowiązujących rozporządzeń pasuje do „{t}”: {lista}. Podaj datę rozporządzenia "
+                 f"albo adres Dz.U., np. '§ 1 Dz.U. {obow[0]['year']} poz. {obow[0]['pos']}'.")
+    elif pasuje:
+        lista = "; ".join(f"{x['title'][:100]} — Dz.U. {x['year']} poz. {x['pos']} ({x.get('status')})"
+                          for x in pasuje[:3])
+        wynik = (f"❌ Rozporządzenie „{t}” nie obowiązuje: {lista}. Narzędzie podaje brzmienie "
+                 f"obowiązujących aktów; brzmienie z dawnego dnia poda verify_article z na_dzien "
+                 f"i adresem Dz.U.")
+    else:
+        wynik = (f"❌ Nie znalazłem w ELI rozporządzenia o tytule „{t}” (przedmiot, data i organ muszą "
+                 f"się zgadzać z tytułem). Sprawdź tytuł albo wskaż adres Dz.U.")
+    _rozporzadzenia[klucz] = (time.time(), wynik)
+    return wynik
+
+
+# --- Dowolny akt UE (numer, CELEX, traktaty) ---
+# „dyrektywy 93/13/EWG”, „rozporządzenia (WE) nr 593/2008”, „rozporządzenia 2016/679”,
+# „decyzji 2011/753/UE”, „CELEX 32019L0770”, „TFUE”, „Karty praw podstawowych”.
+# Z numeru powstaje kilku kandydatów CELEX (kolejność rok/numer zależy od typu
+# i epoki: dyrektywy rok/numer, rozporządzenia do 2014 numer/rok, od 2015 rok/numer).
+# Kandydat przechodzi tylko wtedy, gdy CELLAR zna go jako akt tego typu, a polski
+# tytuł zawiera numer w zapisie z cytatu. Dwa trafienia albo zero — odmowa. Nie zgadujemy.
+_TRAKTATY_UE = (
+    (r'tfue|tfeu|traktat\w*\s+o\s+funkcjonowaniu\s+unii(?:\s+europejskiej)?', "12016E/TXT",
+     "Traktat o funkcjonowaniu Unii Europejskiej"),
+    (r'tue|teu|traktat\w*\s+o\s+unii\s+europejskiej', "12016M/TXT",
+     "Traktat o Unii Europejskiej"),
+    (r'kpp(?:\s*ue)?|kart\w*\s+praw\s+podstawowych(?:\s+unii(?:\s+europejskiej)?|\s+ue)?', "12016P/TXT",
+     "Karta praw podstawowych Unii Europejskiej"),
+)
+_TYP_UE = (("rozporządz", "R", "REG"), ("dyrektyw", "L", "DIR"),
+           ("decyzji ramowej", "F", "DEC"), ("decyzja ramowa", "F", "DEC"), ("decyzj", "D", "DEC"))
+_NUMER_UE_RE = re.compile(r'(?<![\d/])(\d{2,4})\s*/\s*(\d{1,4})(?![\d])')
+_CELEX_RE = re.compile(r'(?:celex[:\s]*)?\b([0-9]\d{4}[A-Z]{1,2}\d{4})\b', re.IGNORECASE)
+_akty_ue: dict[str, tuple[float, dict | str]] = {}
+
+
+def _rok_ue(r: str) -> int | None:
+    n = int(r)
+    if len(r) == 4:
+        return n if 1952 <= n <= _dt.date.today().year else None
+    if len(r) == 2:
+        return 1900 + n if n >= 52 else 2000 + n
+    return None
+
+
+def _kandydaci_celex(sektor: str, a: str, b: str) -> list[str]:
+    """Numer „a/b” z cytatu → kandydaci CELEX (rok, numer) bez powtórzeń."""
+    pary = []
+    if sektor == "R":
+        # od 2015 r. rok/numer („2016/679”), wcześniej numer/rok („593/2008”, „1408/71”)
+        pary += [(b, a), (a, b)] if not (len(a) == 4 and int(a) >= 2015) else [(a, b), (b, a)]
+    else:
+        pary += [(a, b), (b, a)]
+    out = []
+    for rok, nr in pary:
+        r = _rok_ue(rok)
+        if r and len(nr) <= 4:
+            c = f"3{r}{sektor}{int(nr):04d}"
+            if c not in out:
+                out.append(c)
+    return out
+
+
+def _nazwa_ue(tytul: str) -> str:
+    """Pełny tytuł z CELLAR → nazwa do nagłówka (rodzaj, numer, data, przedmiot ≤ 90 zn.)."""
+    t = re.sub(r'\s+', ' ', tytul).strip().rstrip('.')
+    # „2011/753/UE: Decyzja Komisji …” — numer przed dwukropkiem powtarza się w tytule
+    t = re.sub(r'^\d{2,4}/\d{1,4}/[A-ZĄĆĘŁŃÓŚŹŻ]+:\s*', '', t)
+    m = re.match(r'(.+? z dnia \d{1,2} \S+ \d{4} r\.)\s*(.*)', t)
+    if not m:
+        return t[:160]
+    glowa, reszta = m.group(1), m.group(2)
+    reszta = re.split(r'\s*\((?:Tekst mający znaczenie dla EOG|Dz\.U\.)', reszta)[0]
+    return glowa + (" " + (reszta if len(reszta) <= 90 else reszta[:90].rsplit(' ', 1)[0] + " …")
+                    if reszta else "")
+
+
+async def _metadane_ue(celexy: list[str]) -> dict[str, dict]:
+    if not celexy:
+        return {}
+    lista = ",".join(f'"{c}"' for c in celexy)
+    wiersze = await _sparql(
+        "PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>\n"
+        "SELECT ?celex ?title ?inforce ?type ?eif ?eov WHERE { ?w cdm:resource_legal_id_celex ?celex . "
+        f"FILTER(STR(?celex) IN ({lista})) "
+        "OPTIONAL { ?w cdm:resource_legal_in-force ?inforce } "
+        "OPTIONAL { ?w cdm:resource_legal_date_entry-into-force ?eif } "
+        "OPTIONAL { ?w cdm:resource_legal_date_end-of-validity ?eov } "
+        "OPTIONAL { ?w cdm:work_has_resource-type ?type } "
+        "OPTIONAL { ?e cdm:expression_belongs_to_work ?w ; cdm:expression_title ?title ; "
+        "cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/POL> } }")
+    out: dict[str, dict] = {}
+    for w in wiersze:
+        d = out.setdefault(w["celex"], {"tytul": "", "obowiazuje": None, "typy": set(),
+                                        "od": None, "do": None})
+        for pole, klucz in (("eif", "od"), ("eov", "do")):
+            try:
+                x = _dt.date.fromisoformat((w.get(pole) or "")[:10])
+            except ValueError:
+                continue
+            # kilka dat wejścia w życie (przepisy stosowane etapami) — najwcześniejsza;
+            # kilka dat utraty mocy — najpóźniejsza
+            if d[klucz] is None or (x < d[klucz] if klucz == "od" else x > d[klucz]):
+                d[klucz] = x
+        # tytuły CELLAR mają twarde spacje („1985\xa0r.”) — jeden zwykły odstęp
+        d["tytul"] = d["tytul"] or re.sub(r'\s+', ' ', w.get("title", "")).strip()
+        if w.get("inforce") in ("1", "true"):
+            d["obowiazuje"] = True
+        elif w.get("inforce") in ("0", "false") and d["obowiazuje"] is None:
+            d["obowiazuje"] = False
+        if w.get("type"):
+            d["typy"].add(w["type"].rsplit("/", 1)[-1])
+    return out
+
+
+def _wynik_ue(celex: str, meta: dict, nazwa: str | None = None,
+              dzien: _dt.date | None = None) -> dict | str:
+    if dzien:
+        n = nazwa or _nazwa_ue(meta.get("tytul") or "") or f"CELEX {celex}"
+        if meta.get("od") and dzien < meta["od"]:
+            return (f"❌ {n} (CELEX {celex}) wszedł w życie {meta['od']:%d.%m.%Y} — "
+                    f"{dzien:%d.%m.%Y} jeszcze nie obowiązywał.")
+        if meta.get("do") and meta["do"].year < 9999 and dzien > meta["do"]:
+            return (f"❌ {n} (CELEX {celex}) obowiązywał do {meta['do']:%d.%m.%Y} — "
+                    f"{dzien:%d.%m.%Y} już nie obowiązywał.")
+    if not meta.get("tytul") and not nazwa:
+        return (f"❌ Akt CELEX {celex} nie ma w CELLAR polskiej wersji językowej (akty sprzed "
+                f"1.05.2004 r. spoza polskiego wydania specjalnego Dz.U. UE) — narzędzie podaje "
+                f"tylko tekst polski.")
+    if meta.get("obowiazuje") is False and not dzien:
+        do = f" (obowiązywał do {meta['do']:%d.%m.%Y})" if meta.get("do") else ""
+        return (f"❌ {nazwa or _nazwa_ue(meta['tytul'])} (CELEX {celex}) wg CELLAR nie obowiązuje{do} "
+                f"— narzędzie podaje brzmienie obowiązujących aktów; brzmienie z dnia, w którym "
+                f"obowiązywał, poda verify_article z na_dzien.")
+    return dict(celex=celex, name=nazwa or _nazwa_ue(meta["tytul"]) or f"CELEX {celex}")
+
+
+async def _akt_ue_z_cytatu(tekst: str, dzien: _dt.date | None = None) -> dict | str | None:
+    """Słownik aktu UE (jak w EU_ACTS), komunikat odmowy (str) albo None,
+    gdy tekst nie wskazuje aktu UE."""
+    t = re.sub(r'\s+', ' ', tekst or "").strip().rstrip('.')
+    nisko = t.lower()
+    klucz = f"{nisko}|{dzien}"
+    if klucz in _akty_ue and time.time() - _akty_ue[klucz][0] < _KATALOG_TTL:
+        return _akty_ue[klucz][1]
+
+    wynik: dict | str | None = None
+    for wzor, celex, nazwa in _TRAKTATY_UE:
+        if re.fullmatch(rf'(?:art\.\s*)?{wzor}(?:\s*\(.*\))?', nisko):
+            wynik = dict(celex=celex, name=nazwa)
+            break
+    if wynik is None and (m := _CELEX_RE.search(t)):
+        celex = m.group(1).upper()
+        meta = (await _metadane_ue([celex])).get(celex)
+        wynik = (_wynik_ue(celex, meta, dzien=dzien) if meta
+                 else f"❌ CELLAR nie zna aktu o numerze CELEX {celex}.")
+    if wynik is None:
+        typ = next(((sek, cd) for slowo, sek, cd in _TYP_UE if slowo in nisko), None)
+        num = _NUMER_UE_RE.search(t)
+        # „rozporządzenia … Dz.U. 2025 poz. 1899” to akt polski — ten tor go nie bierze
+        if typ and num and not _ADRES_DZU_RE.search(t):
+            sektor, kod_typu = typ
+            a, b = num.group(1), num.group(2)
+            kand = _kandydaci_celex(sektor, a, b)
+            meta = await _metadane_ue(kand)
+            zapis = re.compile(rf'(?<![\d/]){re.escape(a)}/{re.escape(b)}(?![\d])')
+            trafione = [c for c in kand if c in meta
+                        and any(x.startswith(kod_typu) for x in meta[c]["typy"])
+                        and zapis.search(meta[c]["tytul"] or "")]
+            if not trafione:
+                # stare polskie tytuły dyrektyw nie mają numeru („Dyrektywa Rady z dnia
+                # 25 lipca 1985 r. …” = 85/374/EWG): wtedy jedyny kandydat tego rodzaju,
+                # którego rok z CELEX-u to rok przyjęcia w tytule albo następny (87/102/EWG
+                # przyjęta 22.12.1986 r., numer z roku publikacji)
+                trafione = [c for c in kand if c in meta
+                            and any(x.startswith(kod_typu) for x in meta[c]["typy"])
+                            and re.search(rf'z dnia \d{{1,2}} \S+ (?:{c[1:5]}|{int(c[1:5]) - 1}) r\.',
+                                          meta[c]["tytul"] or "")]
+                trafione = trafione if len(trafione) == 1 else []
+            if len(trafione) == 1:
+                wynik = _wynik_ue(trafione[0], meta[trafione[0]], dzien=dzien)
+            elif len(trafione) > 1:
+                wynik = ("❌ Numer " + f"{a}/{b} wskazuje więcej niż jeden akt UE: "
+                         + "; ".join(f"{c} — {_nazwa_ue(meta[c]['tytul'])}" for c in trafione)
+                         + ". Podaj CELEX, np. 'art. 1 CELEX " + trafione[0] + "'.")
+            else:
+                wynik = (f"❌ Nie znalazłem w CELLAR aktu UE „{t}” (sprawdzone CELEX: "
+                         f"{', '.join(kand) or 'brak'}). Sprawdź rodzaj i numer aktu albo podaj CELEX.")
+    if wynik is not None:
+        _akty_ue[klucz] = (time.time(), wynik)
+    return wynik
+
+
+async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str,
+                        dzien: _dt.date | None = None) -> str:
+    """Artykuł aktu UE z najnowszej wersji skonsolidowanej obowiązującej dziś
+    (albo we wskazanym dniu), a gdy jej nie ma — z tekstu pierwotnego, z jawną
+    informacją o zmianach."""
+    dzis = dzien or _dt.date.today()
+    wersja = await _wersja_eu(info["celex"], dzien)
     skons = wersja["celex"] != info["celex"]
     uwaga_pobrania = ""
     text = await _fetch_eu({**info, "celex": wersja["celex"]})
@@ -1391,7 +2024,8 @@ async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str) -> st
         skons = False
         text = await _fetch_eu(info)
     if text is None:
-        return f"❌ Nie udało się pobrać {info['name']} z EUR-Lex"
+        return (f"❌ Nie udało się pobrać {info['name']} ani z CELLAR, ani z EUR-Lex (brak tekstu "
+                f"HTML w wersji polskiej albo chwilowa blokada EUR-Lexu)")
     celex = wersja["celex"] if skons else info["celex"]
     opis_wersji = (f"tekst skonsolidowany {celex}, stan na {wersja['data']:%d.%m.%Y}"
                    if skons else f"tekst pierwotny {celex}")
@@ -1403,7 +2037,8 @@ async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str) -> st
     kody = sorted({k for k in _ZNACZNIK_EU_RE.findall(art_text) if k and k != "B"})
     result = re.sub(r' {2,}', ' ', _ZNACZNIK_EU_RE.sub(' ', art_text)).strip()
     if ustep:
-        result = _cut_ustep(result, ustep)
+        # bez „Artykuł N” na początku: inaczej „6 1.” wygląda jak indeks „§ 1 1.”
+        result = _cut_ustep(re.sub(r'^Artykuł\s+\S+\s*', '', result), ustep)
         if not result:
             return (f"❌ {ref} nie znaleziony w {info['name']} ({opis_wersji}). "
                     f"Sprawdź numer ustępu.")
@@ -1425,7 +2060,10 @@ async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str) -> st
                       + "nie wszedł w życie żaden akt zmieniający")
         akt_kod = "potwierdzona_wg_cellar"
     if przyszle:
-        aktualnosc += f". Zmiany jeszcze nieobowiązujące: {', '.join(przyszle)}"
+        aktualnosc += (f". Zmiany wchodzące w życie po {dzis:%d.%m.%Y}: " if dzien
+                       else ". Zmiany jeszcze nieobowiązujące: ") + ", ".join(przyszle)
+    if dzien:
+        aktualnosc = f"brzmienie na dzień {dzien:%d.%m.%Y} — " + aktualnosc
 
     skad = (_zrodlo.get(f"EU:{celex}") or ("EUR-Lex",))[0]
     if skons:
@@ -1445,7 +2083,8 @@ async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str) -> st
             f"Aktualność: {aktualnosc}\n\n{result}\n\n"
             f"[dla modelu] zrodlo={'tekst_skonsolidowany' if skons else 'tekst_pierwotny_dz_u_ue'}; "
             f"wersja={celex}; aktualnosc={akt_kod}; cytuj_jako=„{cytuj}”; "
-            f"nie_nazywaj_tekstem_urzedowym={'tak' if skons else 'nie_dotyczy'}")
+            f"nie_nazywaj_tekstem_urzedowym={'tak' if skons else 'nie_dotyczy'}"
+            + (f"; na_dzien={dzien.isoformat()}" if dzien else ""))
 
 
 async def verify_article(citation: str) -> str:
@@ -1462,7 +2101,8 @@ async def verify_article(citation: str) -> str:
     ust_ety = ustep and re.sub(
         r'\[(\w+)\]', lambda x: x.group(1).translate(str.maketrans(
             "0123456789abcdefghijklmnoprstuvwxyz", "⁰¹²³⁴⁵⁶⁷⁸⁹ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ")), ustep)
-    ref = f"art. {art}" + (f" {jedn} {ust_ety}" if ustep else "")
+    glowna = "§" if citation.strip().startswith("§") else "art."
+    ref = f"{glowna} {art}" + (f" {jedn} {ust_ety}" if ustep else "")
     pl_key = _resolve(act, PL_ACTS)
     eu_key = _resolve(act, EU_ACTS)
 
@@ -1480,8 +2120,50 @@ async def verify_article(citation: str) -> str:
         except httpx.TimeoutException:
             return f"❌ Timeout pobierania {info['name']} z EUR-Lex"
 
+    try:
+        info_ue = await _akt_ue_z_cytatu(act)
+    except httpx.HTTPError:
+        return f"❌ Nie udało się ustalić aktu UE „{act}” w CELLAR (Urząd Publikacji UE)"
+    if isinstance(info_ue, str):
+        return info_ue
+    if info_ue:
+        try:
+            return await _odpowiedz_eu(info_ue, art, ustep, ref)
+        except httpx.TimeoutException:
+            return f"❌ Timeout pobierania {info_ue['name']} z EUR-Lex"
+
+    try:
+        info = await _akt_z_adresu(act)
+    except httpx.HTTPError:
+        return f"❌ Nie udało się pobrać metadanych aktu {act} z api.sejm.gov.pl"
+    if info is None:
+        try:
+            info = await _rozporzadzenie_z_tytulu(act)
+        except httpx.HTTPError:
+            return f"❌ Nie udało się przeszukać rozporządzeń w api.sejm.gov.pl"
+    if info is None:
+        try:
+            info = await _akt_z_tytulu(act)
+        except httpx.HTTPError:
+            return f"❌ Nie udało się pobrać katalogu ustaw z api.sejm.gov.pl"
+    if isinstance(info, str):
+        return info
+    if info:
+        try:
+            wynik = await _odpowiedz_pl(info, art, ustep, ref)
+        except httpx.TimeoutException:
+            return f"❌ Timeout pobierania {info['name']} z api.sejm.gov.pl"
+        # rozporządzenie zacytowane jako „art. N”: treść to „§ N.” — etykieta jak w źródle
+        if glowna == "art." and re.search(rf'(?m)^§ {re.escape(art)}\.', wynik) \
+                and not re.search(rf'(?m)^Art\. {re.escape(art)}\.', wynik):
+            wynik = wynik.replace(f"**, {ref}", f"**, § {ref[len('art. '):]}", 1)
+        return wynik
+
     known = ", ".join(dict.fromkeys(list(PL_ACTS) + list(EU_ACTS)))
-    return f"❌ Nieznany kod aktu: '{act}'\nObsługiwane: {known}"
+    return (f"❌ Nieznany kod aktu: '{act}'\nObsługiwane: {known}\n"
+            f"Dowolną ustawę można wskazać adresem Dz.U., np. 'art. 5 Dz.U. 2024 poz. 1061', "
+            f"a akt UE numerem albo CELEX-em, np. 'art. 6 ust. 1 dyrektywy 93/13/EWG', "
+            f"'art. 4 rozporządzenia (WE) nr 593/2008', 'art. 267 TFUE', 'art. 1 CELEX 32019L0770'.")
 
 
 def list_acts() -> str:

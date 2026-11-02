@@ -39,7 +39,22 @@ async def verify_article(citation: str, na_dzien: str | None = None) -> str:
     narzędzie ODMAWIA zamiast podać starsze brzmienie.
     Format: 'art. N [ust. M] KOD'. Przykłady: 'art. 45 u.k.k.',
     'art. 385¹ KC', 'art. 18[3d] KP', 'art. 28 ust. 3 RODO'. Kody: list_acts().
-    na_dzien (RRRR-MM-DD, tylko akty PL): brzmienie obowiązujące w tym dniu —
+    Ustawę spoza listy wskaż adresem Dz.U. (także tekstu jednolitego):
+    'art. 5 Dz.U. 2024 poz. 1061', 'art. 2 Dz. U. z 2025 r. poz. 644', 'art. 1 DU/2018/723'.
+    Ustawę można też wskazać tytułem ('art. 9 ustawy o ochronie konkurencji i konsumentów').
+    Rozporządzenie — paragrafem i adresem Dz.U.: '§ 2 ust. 1 Dz.U. 2025 poz. 1899'.
+    Albo tytułem: '§ 2 rozporządzenia Ministra Sprawiedliwości z dnia 22 października 2015 r.
+    w sprawie opłat za czynności adwokackie' (organ i data opcjonalne).
+    Monitor Polski (uchwały, zarządzenia) — adresem: 'art. 6 M.P. 2022 poz. 990';
+    'art. 7 ust. 1 Regulaminu Sejmu'. Umowy międzynarodowe (EKPCz itp.) — odmowa:
+    PDF dwujęzyczny w dwóch kolumnach, odczyt niewiarygodny.
+    Dowolny akt UE — rodzajem i numerem albo CELEX-em: 'art. 6 ust. 1 dyrektywy 93/13/EWG',
+    'art. 4 rozporządzenia (WE) nr 593/2008', 'art. 5 rozporządzenia 2016/679',
+    'art. 2 decyzji 2011/753/UE', 'art. 1 CELEX 32019L0770'; traktaty i Karta:
+    'art. 267 TFUE', 'art. 4 ust. 3 TUE', 'art. 47 Karty praw podstawowych'.
+    Akt UE niejednoznaczny, nieobowiązujący albo bez wersji polskiej — odmowa.
+    na_dzien (RRRR-MM-DD): brzmienie obowiązujące w tym dniu. Akty UE — wersja
+    skonsolidowana obowiązująca w tym dniu (także akt już uchylony). Akty PL —
     z tekstu jednolitego sprzed tego dnia i kolejnego, z wykazem nowelizacji;
     „Ustalenie:” mówi, czy brzmienie jest potwierdzone, ustalone z treści
     nowelizacji, czy nieustalone (wtedy oba brzmienia). Także data przyszła."""

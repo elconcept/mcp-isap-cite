@@ -119,6 +119,16 @@ def _rozdziel_indeksy(s: str) -> str:
 
 _PRZYPIS_RE = re.compile(r"\[\^([^\]\s]+)\]")
 _NOTKA_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+⁾")
+# etykieta odnośnika redakcyjnego „I)” (t.j.: „1)I) Niniejsza ustawa…”, „I) Odnośnik dodany
+# przez…”): pdftotext wypisuje ją osobno, a jako słowo „i” nie była pomijana przy porównaniu
+# z warstwą — odmowa dla artykułów ze strony z tym odnośnikiem (O.p. art. 3; #6, propozycja
+# @PolskiAgentW: 491 t.j. 2025–2026 bez HTML, odmów 341 → 313, nowych 0)
+# Tylko w pozycji etykiety — po numerze odnośnika („1)I)”), po „⁾”, na początku wiersza
+# albo przypisu („[^1]: I) Niniejsza…”, „…2023). I) Odnośnik…”) i przed wielką literą lub
+# cyfrą; w treści („załącznik I) rozporządzenia”) liczba rzymska zostaje, bo inaczej
+# zmiana „I” → „II” przechodziłaby porównanie jako identyczna (przegląd Astry).
+_RZYMSKA_ETYKIETA_RE = re.compile(
+    r"(?:(?<=\d\))|(?<=⁾)|(?<=[.:)]\s)|^)[ \t]*[IVX]{1,4}\)(?=\s+[A-ZĄĆĘŁŃÓŚŹŻ\d])", re.M)
 _SLOWO_RE = re.compile(r"\x01?[^\W_]+", re.UNICODE)
 _LITERA_CYFRA_RE = re.compile(r"(?<=[^\W\d_])(?=\d)", re.UNICODE)
 
@@ -130,6 +140,7 @@ def tokeny(s: str, opcjonalne: bool = False) -> list[str]:
     górnego zaczynają się znacznikiem OPC."""
     s = _PRZYPIS_RE.sub(" ", s)
     s = _NOTKA_RE.sub(" ", s)
+    s = _RZYMSKA_ETYKIETA_RE.sub(" ", s)
     s = _rozdziel_indeksy(s)
     s = unicodedata.normalize("NFKC", s).lower()
     s = _LITERA_CYFRA_RE.sub(" ", s)
@@ -258,13 +269,39 @@ def _wybierz_dzieci(dzieci: list[dict], wyb: dict) -> list[dict]:
     return [ch for i, ch in enumerate(dzieci) if i not in pomin]
 
 
+def _wybierz_zdania(tekst: str, wyb: dict) -> str:
+    """Zdanie wydrukowane w dwóch brzmieniach jedno po drugim: „stare.[^A] nowe.[^B]”,
+    gdzie odnośnik A mówi „Zdanie … w tym brzmieniu obowiązuje do wejścia w życie
+    zmiany, o której mowa w odnośniku B”, a B podaje datę nowego brzmienia (art. 505
+    k.p.k., t.j. 2026: od 1.10.2029). Gdy nowe brzmienie jeszcze nie obowiązuje,
+    wycinamy je (od A do B włącznie) — początek nowego zdania wyznacza odnośnik A.
+    Gdy już obowiązuje, początku STAREGO zdania nie da się pewnie wyznaczyć, więc
+    para zostaje i jednostka będzie niejednoznaczna (odmowa)."""
+    from legal_cite.core import _ZDANIE_DO_ZMIANY_RE, _data_wejscia
+    for m in list(_PRZYPIS_RE.finditer(tekst))[::-1]:  # od końca: wycięcia nie przesuwają wcześniejszych
+        z = _ZDANIE_DO_ZMIANY_RE.search(wyb["przypisy"].get(m.group(1)) or "")
+        if not z:
+            continue
+        nast = _PRZYPIS_RE.search(tekst, m.end())
+        if not nast or nast.group(1) != z.group(2):
+            continue
+        d = _data_wejscia(wyb["przypisy"], z.group(2))
+        if d is None or d <= wyb["dzis"]:
+            continue
+        tekst = tekst[:m.start()] + tekst[nast.end():]
+        wyb["zdania_ok"].add(m.group(1))
+        wyb["uwagi"].append(f"⚠ Zdanie {z.group(1)}: tekst jednolity drukuje dwa brzmienia; powyżej "
+                            f"obowiązujące, nowe wchodzi w życie {d:%d.%m.%Y}.")
+    return tekst
+
+
 def _tekst_wezla(node: dict, odn: list[str], stop: list[bool], wyb: dict | None = None) -> str:
     typ = node.get("type")
     czesci = []
     if typ in _ETYKIETY:
         czesci.append(_ETYKIETY[typ].format(n=node.get("num", "")))
     if node.get("text"):
-        czesci.append(node["text"])
+        czesci.append(_wybierz_zdania(node["text"], wyb) if wyb is not None else node["text"])
     dzieci = node.get("children") or []
     if wyb is not None:
         dzieci = _wybierz_dzieci(dzieci, wyb)
@@ -292,18 +329,20 @@ def jednostki_md(md: str, przypisy: dict[str, str],
     dozwolone — stoi obok pierwszego). dzis — dzień, na który wybierane są
     obowiązujące brzmienia (domyślnie dzisiejszy)."""
     from eli2md.tree import md_to_tree
-    from legal_cite.core import _data_wejscia
+    from legal_cite.core import _data_wejscia, _zdania_dwa_brzmienia
 
     drzewo = md_to_tree(md)
     # Tekst jednolity jest załącznikiem do obwieszczenia Marszałka Sejmu, więc
     # artykuły ustawy stoją w załączniku, a nie w treści głównej. Bierzemy ten
     # blok dokumentu, w którym jest najwięcej artykułów.
     bloki = [drzewo.get("body") or []] + [a.get("body") or [] for a in drzewo.get("annexes") or []]
-    wezly = max(bloki, key=lambda b: sum(1 for n in b if n.get("type") == "art"))
+    # rozporządzenie nie ma artykułów — jednostką główną są paragrafy („par”)
+    glowna = "art" if any(n.get("type") == "art" for b in bloki for n in b) else "par"
+    wezly = max(bloki, key=lambda b: sum(1 for n in b if n.get("type") == glowna))
     out: list[Jednostka] = []
     monotonicznie, poprzedni = True, -1
     for node in wezly:
-        if node.get("type") != "art":
+        if node.get("type") != glowna:
             continue
         num = str(node.get("num", ""))
         klucz = kanon_md(num)
@@ -316,13 +355,18 @@ def jednostki_md(md: str, przypisy: dict[str, str],
         odn: list[str] = []
         pelny = _tekst_wezla(node, odn, [False])
         wyb = {"przypisy": przypisy, "dzis": dzis or _dt.date.today(), "uwagi": [],
-               "niejednoznaczne": False}
-        tekst = _tekst_wezla(node, [], [False], wyb)
+               "niejednoznaczne": False, "zdania_ok": set()}
+        odn_wyb: list[str] = []
+        tekst = _tekst_wezla(node, odn_wyb, [False], wyb)
         # data brzmienia artykułu: z odnośnika przy jego oznaczeniu, a nie z
         # pierwszego odnośnika w treści — ten bywa odnośnikiem paragrafu
         # (art. 860 k.c.: „Dodany…” przy § 3 nie datuje całego artykułu)
         wlasny = _wlasny_odnosnik(node)
         data = _data_wejscia(przypisy, wlasny) if wlasny else None
+        zdania = _zdania_dwa_brzmienia(przypisy, odn_wyb)  # tylko nierozstrzygnięte wystąpienia (#13)
+        if zdania:
+            wyb["niejednoznaczne"] = True
+            wyb["uwagi"] += zdania
         out.append(Jednostka(num, klucz, tekst, odn, data, pelny=pelny,
                              uwagi=wyb["uwagi"], niejednoznaczne=wyb["niejednoznaczne"],
                              wlasny_odnosnik=wlasny))
@@ -465,7 +509,8 @@ def wyjasnienia_warstwy(raw_tok: list[str], przypisy: dict[str, str], pos: str) 
     poczatek_bloku[n] = 1
     strony: list[int] = []              # pozycje nagłówków stron
     for k in range(n - 3):
-        if raw_tok[k] == "dziennik" and raw_tok[k + 1] == "ustaw":
+        # nagłówek strony: „Dziennik Ustaw – 3 – Poz. 795” albo „Monitor Polski – 3 – Poz. 573”
+        if (raw_tok[k], raw_tok[k + 1]) in (("dziennik", "ustaw"), ("monitor", "polski")):
             for q in range(k + 2, min(n - 1, k + 3 + _MAX_ROZSUNIECIE)):
                 if raw_tok[q] == "poz" and raw_tok[q + 1] == pos:
                     for x in (k, k + 1, q, q + 1):
@@ -598,6 +643,9 @@ class OdczytPDF:
 
 _odczyty: dict[str, OdczytPDF] = {}
 _blokady: dict[str, asyncio.Lock] = {}
+# Konwersja eli2md to minuta CPU i setki MB; przy dowolnych ustawach (adres Dz.U.,
+# katalog) seria zapytań o różne akty uruchamiała je równolegle — jedna naraz.
+_KONWERSJE = asyncio.Semaphore(1)
 
 
 # --- trwały cache w Cloud Storage (opcjonalny) ------------------------------
@@ -681,19 +729,24 @@ def _warstwa(pdf_path: pathlib.Path, txt_path: pathlib.Path) -> str | None:
     return txt_path.read_text(encoding="utf-8")
 
 
-async def odczyt(ident: str, meta_tj: dict | None = None) -> OdczytPDF:
+async def odczyt(ident: str, meta_tj: dict | None = None, plik_u: str | None = None) -> OdczytPDF:
     """Pobiera PDF tekstu jednolitego ident (np. DU/2026/1245), konwertuje go
     (w wątku, bo trwa to do ponad minuty) i przygotowuje dane do kontroli.
-    Wynik trzymany w pamięci procesu i na dysku."""
-    if ident in _odczyty:
-        return _odczyty[ident]
-    lock = _blokady.setdefault(ident, asyncio.Lock())
+    Wynik trzymany w pamięci procesu i na dysku. plik_u — zamiast tekstu
+    z Dz.U. plik typu „U” z ELI (tekst ujednolicony Kancelarii Sejmu, np.
+    Konstytucja: D19970483Lj.pdf); pamięć podręczna osobna."""
+    klucz = ident + ("#U" if plik_u else "")
+    if klucz in _odczyty:
+        return _odczyty[klucz]
+    lock = _blokady.setdefault(klucz, asyncio.Lock())
     async with lock:
-        if ident in _odczyty:
-            return _odczyty[ident]
+        if klucz in _odczyty:
+            return _odczyty[klucz]
         pub, year, pos = ident.split("/")
-        url_pdf = f"{BASE}/{pub}/{year}/{pos}/text.pdf"
+        url_pdf = (f"{BASE}/{pub}/{year}/{pos}/text/U/{plik_u}" if plik_u
+                   else f"{BASE}/{pub}/{year}/{pos}/text.pdf")
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        pos = pos + ("U" if plik_u else "")  # nazwy plików w pamięci podręcznej
         pdf_path = CACHE_DIR / f"{pub}_{year}_{pos}.pdf"
         async with httpx.AsyncClient(follow_redirects=True, timeout=60, headers=_HEADERS) as c:
             if meta_tj is None:
@@ -709,13 +762,14 @@ async def odczyt(ident: str, meta_tj: dict | None = None) -> OdczytPDF:
         stempel = hashlib.sha256((sha + wersja).encode()).hexdigest()[:16]
         md_path = CACHE_DIR / f"{pub}_{year}_{pos}_{stempel}.md"
         txt_path = CACHE_DIR / f"{pub}_{year}_{pos}_{sha[:16]}.txt"
-        md, raw = await asyncio.gather(
-            asyncio.to_thread(_konwertuj, pdf_path, md_path),
-            asyncio.to_thread(_warstwa, pdf_path, txt_path))
+        async with _KONWERSJE:
+            md, raw = await asyncio.gather(
+                asyncio.to_thread(_konwertuj, pdf_path, md_path),
+                asyncio.to_thread(_warstwa, pdf_path, txt_path))
         przypisy = przypisy_md(md)
         jednostki, monotoniczne = jednostki_md(md, przypisy)
         raw_tok = _tokeny_pdftotext(raw) if raw else []
-        wyjasnienia = wyjasnienia_warstwy(raw_tok, przypisy, pos)
+        wyjasnienia = wyjasnienia_warstwy(raw_tok, przypisy, pos.rstrip("U"))
         wynik = OdczytPDF(ident=ident, url_pdf=url_pdf, sha256=sha,
                           data_tj=meta_tj.get("announcementDate") or "",
                           adres=meta_tj.get("displayAddress") or ident,
@@ -724,7 +778,7 @@ async def odczyt(ident: str, meta_tj: dict | None = None) -> OdczytPDF:
                           raw_tok=raw_tok, wyjasnienia=wyjasnienia, md=md)
         logger.info("odczyt pdf %s: artykulow=%d monotonicznie=%s pdftotext=%s",
                     ident, len(jednostki), monotoniczne, bool(raw))
-        _odczyty[ident] = wynik
+        _odczyty[klucz] = wynik
         return wynik
 
 
