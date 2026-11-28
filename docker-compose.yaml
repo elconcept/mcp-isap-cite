@@ -1,34 +1,34 @@
-# mcp-cite - weryfikacja brzmienia przepisu PL/UE (Streamable HTTP, /mcp, port 8080, bezstanowy). Stack Portainera "mcp-cite".
-# Port na hoscie 8404 (LAN, bez autoryzacji: http://10.0.10.201:8404/mcp). Z internetu: https://mcp-cite.xlap.pl/mcp - tunel cloudflared, bez Access (publiczny,
-# bezstanowy - konektory claude.ai/ChatGPT). cf_mcp_cite: cloudflared + ten serwis, z wyjsciem do internetu.
-# Przebudowa po pushu na main: deploy-hook (.github/workflows/deploy.yml).
 services:
-  mcp-cite:
-    build:
-      context: /volume2/docker/mcp-cite
-      dockerfile: Dockerfile
-    image: mcp-cite:latest
-    container_name: mcp-cite
+  isap-cite:
+    image: concept5400/isap-cite:latest
+    container_name: legal-cite
     user: "1029:100"
     environment:
-      - TZ=Europe/Warsaw
-      - PORT=8080
-      - HOME=/tmp
-      - LEGAL_CITE_CACHE=/cache
-    ports:
-      - "8404:8080"
-    networks:
-      - cf_mcp_cite
-    # konwersje PDF tekstow jednolitych (30-90 s kazda) trwale miedzy restartami; katalog poza gitem (.git/info/exclude)
+      TZ: Europe/Warsaw
+      PORT: "8080"
+      HOME: /tmp
+      LEGAL_CITE_CACHE: /cache
     volumes:
-      - /volume2/docker/mcp-cite/cache:/cache
+      - /volume2/docker/isap-cite/cache:/cache
+    expose:
+      - "8080"
+    networks:
+      - cf_edge_mcp
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection((\"127.0.0.1\", 8080), 3)"]
+      test:
+        - CMD
+        - python
+        - -c
+        - import socket; socket.create_connection(('127.0.0.1', 8080), 3)
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
-
 networks:
-  cf_mcp_cite:
+  cf_edge_mcp:
     external: true
