@@ -8,8 +8,9 @@ i porównania tekstów:
 
 1. między tekstem "przed" a wskazanym dniem nie weszła w życie żadna
    nowelizacja ustawy → brzmienie z "przed";
-2. artykuł brzmi tak samo w "przed" i "po" → to brzmienie (nowelizacje z tego
-   okresu go nie zmieniły);
+2. artykuł brzmi tak samo w "przed" i "po", a po jednej stronie dnia żadna
+   nowelizacja z okresu nie mogła go dotknąć → to brzmienie (samo A = A nie
+   wyklucza zmiany przed dniem cofniętej po nim: A → B → A);
 3. wszystkie nowelizacje z okresu między "przed" a "po" weszły w życie najpóźniej
    we wskazanym dniu → brzmienie z "po".
 
@@ -39,9 +40,11 @@ logger = logging.getLogger(__name__)
 
 BASE = "https://api.sejm.gov.pl/eli/acts"
 _TTL = 6 * 3600
+_TTL_BRAKU = 300   # jak długo pamiętamy „brak fragmentu” w dodatku (przejściowo błędna treść nie zostaje do restartu)
 _akty: dict[str, tuple[float, dict]] = {}       # ident → (czas, metadane)
 _html_tj: dict[str, str] = {}                   # ident → surowy HTML tekstu
 _segmenty: dict[tuple[str, str], str | None] = {}  # (nowelizacja, akt) → fragment zmieniający akt
+_segmenty_tematu: dict[tuple[str, str, str], tuple[float, str | None]] = {}  # (nowelizacja, akt, przedmiot) → fragment (dodatek)
 
 
 def _adres(ident: str) -> str:
@@ -60,7 +63,11 @@ async def _meta(c: httpx.AsyncClient, ident: str) -> dict:
     hit = _akty.get(ident)
     if hit and time.monotonic() - hit[0] < _TTL:
         return hit[1]
-    meta = (await c.get(f"{BASE}/{ident}")).json()
+    r = await c.get(f"{BASE}/{ident}")
+    r.raise_for_status()              # 503 z JSON-em „awaria” nie może trafić do pamięci podręcznej
+    meta = r.json()
+    if not isinstance(meta, dict) or not (meta.get("title") or meta.get("address") or meta.get("ELI")):
+        raise ValueError(f"metadane {ident}: nierozpoznana odpowiedź")
     _akty[ident] = (time.monotonic(), meta)
     return meta
 
@@ -138,7 +145,7 @@ async def _artykul(c: httpx.AsyncClient, info: dict, wpis: dict, art: str,
             return "nie_obowiazuje", None
         if jedn.niejednoznaczne or nieznane:
             return "niejednoznaczne", "; ".join(jedn.uwagi)
-        if not od.raw_tok or not pdf_tj.wiernosc_pdftotext(jedn, od.raw_tok, od.wyjasnienia).ok:
+        if not od.raw_tok or not od.wiernosc(jedn).ok:
             return "blad", "odczyt PDF nie przeszedł kontroli warstwy tekstowej"
         return "ok", jedn.czysty()
     except httpx.HTTPError as e:
@@ -147,19 +154,74 @@ async def _artykul(c: httpx.AsyncClient, info: dict, wpis: dict, art: str,
         core._NA_DZIEN.reset(token)
 
 
-def _segment(tekst_html: str, data_ustawy: str) -> str | None:
+_RE_ZNACZNIK_HTML = re.compile(r'</?(?:p|div|span|a|sup|sub|br|table|tr|td|th|li|ul|ol|body|html|h[1-6]|em|strong|b|i)\b[^>]*>', re.I)
+
+
+_NA_INDEKS = str.maketrans("1234567890abcdefghijklmnoprstuvwxyz+-−", "¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ⁺⁻⁻")
+_NA_DOLNY = str.maketrans("1234567890+-−", "₁₂₃₄₅₆₇₈₉₀₊₋₋")
+
+
+def _indeks(m: re.Match, mapa: dict, znak: str) -> str:
+    """Indeks z HTML jako znaki indeksu („<sup>2</sup>” → „²”, „<sub>2</sub>” → „₂”): m², 2¹⁰, 10⁻³,
+    art. 385¹ᵃ — znaczenie zachowane w cytacie. Znak bez odpowiednika (wielka litera, „q”) → cały indeks
+    dosłownie w zapisie „^(N)” albo „_(N)”, bez zmiany wielkości liter."""
+    x = _html.unescape(m.group(1))
+    g = x.translate(mapa)
+    return g if not any(z.isascii() or z == "−" for z in g) else f"{znak}({x})"
+
+
+def _tekst_plaski(tekst: str, html: bool | None = None) -> str:
+    """Tekst nowelizacji do przeszukiwania. HTML: bez skryptów, odnośników redakcyjnych z dymkami (jak w
+    core._strip_html), z zachowaniem INDEKSÓW: „131<sup>1</sup><sup>a</sup>” → „131¹ᵃ”, „m<sup>2</sup>” → „m²”
+    (`_indeks`), bez znaczników i z odkodowanymi encjami. Tekst z PDF (warstwa tekstowa) NIE jest HTML-em: znaki „<”, „>” i „&” w przepisie
+    („x < 5, a y > 10”) zostają dosłownie; zdejmujemy tylko nagłówki i stopki stron Dz.U. (przegląd bramki)."""
+    # html=None: rozpoznanie po treści (tryb na dzień); dodatek podaje rodzaj źródła wprost (PDF → False)
+    if html if html is not None else _RE_ZNACZNIK_HTML.search(tekst[:20000]):
+        t = re.sub(r'<(script|style)\b[^>]*>.*?</\1>', ' ', tekst, flags=re.I | re.S)
+        t = re.sub(r'<a\b[^>]*class="[^"]*gloss-link[^"]*"[^>]*>.*?</a>', ' ', t, flags=re.I | re.S)
+        t = re.sub(r'</sup>\s*<sup>', '', t, flags=re.I)                       # kolejne indeksy: „1” „a” → „1a”
+        t = re.sub(r'<sup>\s*([0-9A-Za-z+\-−]{1,6}|&minus;[0-9]{1,4})\s*</sup>',
+                   lambda m: _indeks(m, _NA_INDEKS, "^"), t, flags=re.I)
+        t = re.sub(r'<sub>\s*([0-9A-Za-z+\-−]{1,6})\s*</sub>', lambda m: _indeks(m, _NA_DOLNY, "_"), t, flags=re.I)
+        t = _html.unescape(re.sub(r'<[^>]+>', ' ', t))
+    else:
+        t = tekst
+    return re.sub(r'\s+', ' ', _STOPKA_DZU.sub(' ', t))
+
+
+def _slowa(tekst: str) -> list[str]:
+    """Wszystkie wyrazy tytułu w kolejności (małe litery, bez interpunkcji i myślników) — przedmiot ustawy
+    porównujemy w całości: „o podatku od gier” ≠ „o podatku od psów” ani „… publicznych i niepublicznych”."""
+    return re.findall(r'[a-ząćęłńóśźż0-9]+', (tekst or "").lower())
+
+
+def _segment(tekst_html: str, data_ustawy: str, temat: str | None = None,
+             html: bool | None = None) -> str | None:
     """Część nowelizacji zmieniająca naszą ustawę: od „W ustawie z dnia …” do
-    następnego artykułu nowelizacji."""
-    tekst = re.sub(r'<(script|style)\b[^>]*>.*?</\1>', ' ', tekst_html, flags=re.I | re.S)
-    tekst = re.sub(r'\s+', ' ', _html.unescape(re.sub(r'<[^>]+>', ' ', tekst)))
-    m = re.search(r'[Ww] ustawie z dnia ' + re.escape(data_ustawy), tekst)
-    if not m:
-        return None
+    następnego artykułu nowelizacji. Z `temat` (część tytułu po dacie, np. „o kredycie konsumenckim”) wybiera
+    tylko fragment, w którym zaraz po dacie stoi DOKŁADNIE ten przedmiot (równość listy wyrazów: „Kodeks cywilny” ≠ „Przepisy wprowadzające Kodeks cywilny”) — dwie ustawy tej samej daty nie mogą się
+    zamienić (przegląd bramki 2026-12-20); bez dopasowania → None."""
+    tekst = _tekst_plaski(tekst_html, html)
+    kandydaci = list(re.finditer(r'[Ww] ustawie z dnia ' + re.escape(data_ustawy), tekst))
+    if temat and _slowa(temat):
+        # początek zmiany to zdanie „W ustawie z dnia …” (wielka litera); „…w ustawie z dnia …” w treści
+        # przepisu to odesłanie, nie kandydat (DU/2019/1655 miało ich kilkadziesiąt obok „Art. 1. W ustawie…”)
+        kandydaci = [k for k in kandydaci if k.group(0)[0] == "W"]
+        potrzebne = _slowa(temat)
+        kandydaci = [k for k in kandydaci
+                     if potrzebne == _slowa(re.split(r'\(|wprowadza\s+się|zmiany\s*:', tekst[k.end():k.end() + 300])[0])]
+        if len(kandydaci) > 1:
+            return None   # ta sama ustawa wymieniona kilka razy albo wieloznaczność — nie zgadujemy
+    return _segment_od(tekst, kandydaci[0]) if kandydaci else None
+
+
+def _segment_od(tekst: str, m: re.Match) -> str:
+    """Fragment od „W ustawie z dnia …” (dopasowanie m) do następnego artykułu nowelizacji."""
     reszta = tekst[m.end():]
     # granica to kolejny artykuł nowelizacji, nie „Art. 5a. Przepis…” w cudzysłowie
     # (treść dodawanego artykułu) — inaczej dalsze zmiany wypadłyby z segmentu
     koniec = len(reszta)
-    for k in re.finditer(r'Art\.\s*\d+[a-z]*\.\s+(?:W\s+ustawie|Do\s|Przepis|Ustawa\s+wchodzi|Traci\s+moc)',
+    for k in re.finditer(r'Art\.\s*\d+[a-z]*\s*\.\s+(?:W\s+ustawie|Do\s|Przepis|Ustawa\s+wchodzi|Traci\s+moc)',
                          reszta):
         if reszta.count("„", 0, k.start()) <= reszta.count("”", 0, k.start()):
             koniec = k.start()
@@ -167,29 +229,58 @@ def _segment(tekst_html: str, data_ustawy: str) -> str | None:
     return tekst[m.start():m.end() + koniec]
 
 
+def _segmenty_ustawy(tekst_html: str, data_ustawy: str, temat: str) -> tuple[str, str] | None:
+    """(zmiany bezpośrednie, zmiany w cytatach) ustawy z tą datą i tym przedmiotem; None, gdy nowelizacja jej
+    nie zmienia. Cytat to nowe brzmienie przepisu INNEJ nowelizacji („art. 2 otrzymuje brzmienie: „Art. 2.
+    W ustawie z dnia …”, np. DU/2020/288): ma własny termin wejścia w życie, więc świadczy tylko o możliwej
+    zmianie. Przedmiot porównujemy bez odstępów („opodatku dochodowym” w HTML DU/2023/1617)."""
+    tekst, wzor = _tekst_plaski(tekst_html), "".join(_slowa(temat))
+    wprost, cytaty = [], []
+    for m in re.finditer(r'W ustawie z dnia ' + re.escape(data_ustawy), tekst):
+        przedmiot = re.split(r'\(|wprowadza\s+się|zmiany\s*:', tekst[m.end():m.end() + 300])[0]
+        if "".join(_slowa(przedmiot)) == wzor:
+            # cudzysłów tuż przed artykułem; liczenie par w całym tekście zawodzi, bo w źródłach się nie bilansują
+            w_cytacie = re.search(r'„\s*(?:Art\.\s*\d+[a-z]*\s*\.\s*)?(?:\d+\.\s*)?$', tekst[max(0, m.start() - 40):m.start()])
+            (cytaty if w_cytacie else wprost).append(_segment_od(tekst, m))
+    return ("\n".join(wprost), "\n".join(cytaty)) if wprost or cytaty else None
+
+
 def _numer(art: str) -> str | None:
-    """Wzorzec numeru artykułu w tekście nowelizacji: „118”, „36a”, a dla
-    117¹ / 117[1] także „117 1” (indeks górny po zdjęciu znaczników HTML)."""
-    nr = re.match(r'\d+', art)
-    if not nr:
+    """Wzorzec numeru artykułu w tekście nowelizacji: „118”, „36a”, „59aa”, a dla 117¹ / 117[1] także „117 1”
+    (PDF), „117¹” (`_tekst_plaski` z „117<sup>1</sup>”), „117[1]”, „117(1)” i „117^1”. Sufiks literowy należy
+    do numeru („36a”), indeks stoi po nim („36a¹”). Numer bazowy nie pasuje do numeru z indeksem
+    („art. 385” ≠ „art. 385¹”), a numer z indeksem nie pasuje do dłuższego numeru („art. 51” ≠ art. 5¹)."""
+    art = re.sub(rf'[{_SUP}]+', lambda m: "[" + m.group().translate(_SUP_NA_ZWYKLE) + "]", art.strip())
+    m = re.match(r'(\d+[a-z]*)(.*)$', art, re.S)
+    if not m:
         return None
-    rest = re.sub(r'[\[\]()^\s]', '', art[nr.end():])
+    baza = re.escape(m.group(1))
+    rest = re.sub(r'[\[\]()^\s]', '', m.group(2))
     if not rest:
-        return rf'{nr.group()}(?![\d\w¹²³⁴⁵⁶⁷⁸⁹⁰])(?!\s\d)'
-    sup = rest.translate(str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹"))
-    return rf'{nr.group()}\s*(?:{re.escape(rest)}|{re.escape(sup)})(?![\d\w])'
+        return (rf'(?<!\d){baza}(?![\d\w{_SUP}])(?!\s\d)(?!\s*\[)(?!\s*\^)(?!\s*\(\d)')
+    sup = rest.lower().translate(_NA_INDEKS)
+    r = re.escape(rest)
+    # w zapisie z PDF znaki indeksu bywają rozdzielone odstępem („art. 131 1 a” = 131[1a])
+    r_pdf = r'\s*'.join(re.escape(z) for z in rest)
+    # cyfry indeksu bez odstępu („art. 51”) to inny numer, nie 5¹ — w zapisie z PDF wymagamy odstępu
+    return (rf'(?<!\d){baza}(?:\s+{r_pdf}|\s*{re.escape(sup)}|\s*\[{r}\]|\s*\({r}\)|\s*\^{r})'
+            rf'(?![\d\w\[{_SUP}])')
 
 
 def _wymienia(segment: str, art: str) -> bool:
+    """Czy nowelizacja wymienia artykuł: „art. 118”, zakres „art. 12–15” albo wyliczenie
+    „w art. 1 i 2”, „art. 5, 7–9 oraz 12a”, „art. 1 i 6¹”, „art. 1 i 6 1.” (ten sam parser
+    numerów co wybór przepisów zmieniających, `_art_w_glowie`). Bez wyliczeń „art. 1 i 2”
+    dawało dla art. 2 „nie wymienia”, a to wykluczało A → B → A."""
     numer = _numer(art)
     if not numer:
         return False
     if re.search(rf'(?<![\w.])art\.\s*{numer}', segment, re.I):
         return True
-    if not re.fullmatch(r'\d+', art):
-        return False
-    n = int(art)
-    return any(int(a) <= n <= int(b) for a, b in re.findall(r'art\.\s*(\d+)\s*[–-]\s*(\d+)', segment))
+    try:
+        return _art_w_glowie(segment, art)
+    except NiepewnyOdczyt:
+        return True     # niepełny zapis indeksu: „mogła zmienić”, nie „nie wymienia”
 
 
 def _uchyla(segment: str, art: str, rozdzial: str | None) -> bool:
@@ -236,6 +327,235 @@ def _calosciowa(segment: str) -> bool:
                           segment))
 
 
+# Uchylenie albo zastąpienie całej jednostki wyższego rzędu („uchyla się dział II¹”, „rozdział 3 otrzymuje
+# brzmienie”). Usuwa albo zastępuje wszystkie artykuły tej jednostki, choć żaden nie pada w nowelizacji.
+_NR_JEDN = (r'(?:(?:pierwsz|drug|trzec|czwart|piąt|szóst|siódm|ósm|dziewiąt|dziesiąt|dwudziest|\w+nast)\w{1,3}(?:\s+[a-h](?![\w)]))?'
+            r'|[\dIVXLC]+[a-z]*[¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]*(?:\[\w+\])?(?:\s+\d{1,2}[a-z]?(?=\s*[;.,]|\s+(?:uchyla|otrzymuje)))?)(?![\w])')
+_CALA_JEDNOSTKA = re.compile(
+    rf'(?i)uchyla\s+się\s+(?P<t1>dział|tytuł|księg|rozdział|oddział)(?P<m1>y|i)?[ęa]?\s+(?P<n1>{_NR_JEDN})'
+    rf'|(?<!tytuł\s)\b(?P<t2>dział|tytuł|księg|rozdział|oddział)(?P<m2>y|i)?a?\s+(?P<n2>{_NR_JEDN})[^;„”.]{{0,40}}?\s+'
+    rf'(?:uchyla\s+się|otrzymuj[eą]\s+brzmienie)')
+_TYP_JEDN = {"dzia": "bran", "tytu": "titl", "księ": "book", "rozd": "chpt", "oddz": "schp"}
+
+
+def _nr_jedn(x: str) -> str:
+    """Numer jednostki do porównania: „II¹”, „II 1” i „II_1” → „II1”; „jedenasty”, „JEDENASTEGO” → „JEDENAST”."""
+    x = re.sub(r'[\s_\[\]]', ' ', x.translate(_SUP_NA_ZWYKLE)).upper().split()
+    if x and len(x[0]) > 3 and not re.fullmatch(r'[\dIVXLC]+[A-Z]?\d*', x[0]):
+        x[0] = re.sub(r'(?:IEGO|IEJ|EGO|EJ|YM|IM|IĄ|IA|IE|Y|I|A|Ą|E)$', '', x[0])
+    return "".join(x)
+
+
+def _cala_jednostka(segment: str, struktura: dict | None) -> bool:
+    """Czy nowelizacja uchyla albo zastępuje jednostkę wyższego rzędu, w której może stać artykuł.
+    `struktura` z `_struktura` (podstawa w HTML): jednostka musi mieć numer jednostki artykułu, a przy
+    „w tytule XI uchyla się dział II¹” także tytuł. Bez struktury (podstawa z PDF) każda taka zmiana może
+    dotyczyć artykułu; księgi — zawsze. Przy wyliczeniu („uchyla się działy II i III”) numerów nie
+    porównujemy: wystarczy, że artykuł stoi w jednostce tego typu. Tak samo, gdy jeden numer jest słowny,
+    a drugi nie."""
+    for m in _CALA_JEDNOSTKA.finditer(segment):
+        typ = _TYP_JEDN[(m.group("t1") or m.group("t2"))[:4].lower()]
+        if struktura is None or typ == "book":
+            return True
+        if struktura.get(typ) is None:
+            continue
+        numer, wlasny = _nr_jedn(m.group("n1") or m.group("n2")), _nr_jedn(struktura[typ])
+        slowny = [not re.match(r'[\dIVXLC]+[A-Z]?\d*$', x) for x in (numer, wlasny)]
+        if not (m.group("m1") or m.group("m2")) and numer != wlasny and slowny[0] == slowny[1]:
+            continue
+        kontekst = segment[max(0, m.start() - 150):m.start()].rsplit(";", 1)[-1]
+        tytul = re.search(rf'(?i)w\s+tytule\s+({_NR_JEDN})', kontekst)
+        if typ != "titl" and tytul and struktura.get("titl") and _nr_jedn(tytul.group(1)) != _nr_jedn(struktura["titl"]):
+            continue
+        return True
+    return False
+
+
+# stopka/nagłówek strony Dz.U. w warstwie PDF — w obu układach: „Dziennik Ustaw – 12 – Poz. 815”, „– 45 – Dziennik Ustaw Poz. 252”
+_STOPKA_DZU = re.compile(r'Dziennik\s+Ustaw\s*[–-]\s*\d+\s*[–-]\s*Poz\.\s*\d+|[–-]\s*\d+\s*[–-]\s*Dziennik\s+Ustaw\s+Poz\.\s*\d+')
+_MAKS_PRZEPIS = 4000  # znaków jednego przepisu zmieniającego w odpowiedzi; dłuższy → ucięty z adnotacją
+
+
+# indeks górny po numerze („Rozdział 4¹”) to znak słowa: bez niego „\b” po „4” nie pasuje
+_GRANICA_ZMIAN = re.compile(r'\s(?:Rozdział|DZIAŁ|Dział)\s+[\dIVXLC]+[¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]*\b|\sArt\.\s*\d+[a-z]*\s*\.\s')
+
+
+class NiepewnyOdczyt(Exception):
+    """Części zmieniającej ustawę nie da się podzielić pewnie (np. niedomknięty cytat) — wycinka nie publikujemy."""
+
+
+def _operacje(segment: str) -> list[str]:
+    """Zmiany w ustawie z części nowelizacji, podzielone wg techniki prawodawczej, ZAWSZE poza cudzysłowem:
+    punkt wykazu kończy się średnikiem, cała zmiana (albo wykaz) — „”.”, a granicą jest też następny rozdział
+    albo artykuł nowelizacji („Rozdział 10”, „Art. 125.”). Numeracja punktów nie jest podstawą podziału:
+    w warstwie tekstowej PDF etykieta „3)” bywa przestawiona („…, c) 3) w ust. 7 …”, ustawa o KSC, Dz.U. 2026 poz. 815).
+    Fragment bez wzmianki o artykule (kolejna litera punktu) dołączany jest do poprzedniego."""
+    naglowek_do = segment.find("„")
+    m = re.search(r'zmiany\s*:', segment[:naglowek_do] if naglowek_do >= 0 else segment)  # tylko przed pierwszym cytatem
+    tekst = segment[m.end():] if m else re.sub(r'^[Ww] ustawie z dnia .*?\)\s*', '', segment, count=1)
+    # wprowadzenie dotyczące artykułu („… (Dz. U. poz. 1) w art. 5 wprowadza się następujące zmiany:”):
+    # podpunkty dotyczą jednostek tego artykułu, więc każdy dostaje DOSŁOWNE wprowadzenie i znak pominięcia
+    # „[…]” — bez składania zdania z fragmentów; odesłanie do innego artykułu w podpunkcie kontekstu nie znosi
+    wstep = ""
+    if m:
+        poczatek_wstepu = re.match(r'[Ww] ustawie z dnia .*?\)\s*', segment)
+        wstep = segment[poczatek_wstepu.end() if poczatek_wstepu else 0:m.end()].strip()
+        if not re.search(r'(?<![\w.])art\.', wstep, re.I):
+            wstep = ""
+    granica = _GRANICA_ZMIAN.search(tekst)
+    glebokosc, czesci, poczatek, i = 0, [], 0, 0
+    while i < len(tekst):
+        ch = tekst[i]
+        # HTML ELI zapisuje czasem ZAMKNIĘCIE znakiem otwierającym („… dalej „adresami …” „; 2) w art. 26”,
+        # k.s.h. Dz.U. 2020 poz. 2320): „ po zamknięciu ” i przed interpunkcją to zamknięcie. Zagnieżdżony cytat
+        # z interpunkcją w środku („Art. 5. Stosuje się znak „;”. …”) zostaje otwarciem
+        zamkniecie = ch == "”" or (ch == "„" and glebokosc > 0 and tekst[:i].rstrip().endswith("”")
+                                   and re.match(r'\s*[;,.:)]', tekst[i + 1:i + 8]))
+        if ch == "„" and not zamkniecie:
+            glebokosc += 1
+        elif zamkniecie:
+            if glebokosc == 0:
+                raise NiepewnyOdczyt("nadmiarowe zamknięcie cytatu")
+            glebokosc -= 1
+            kropka = re.match(r'\s*\.', tekst[i + 1:i + 4])
+            if glebokosc == 0 and kropka:  # koniec wykazu: „”.”, w HTML także „” .”
+                czesci.append(tekst[poczatek:i + 1 + kropka.end()]); poczatek = len(tekst); break
+        elif glebokosc == 0 and ch == ";":
+            czesci.append(tekst[poczatek:i + 1]); poczatek = i + 1
+        elif glebokosc == 0 and granica and i == granica.start():
+            break
+        if glebokosc == 0 and granica and granica.start() < i:
+            granica = _GRANICA_ZMIAN.search(tekst, i)  # granica wewnątrz cudzysłowu się nie liczy
+        i += 1
+    if glebokosc > 0:
+        # cytat niedomknięty do końca tekstu: granice operacji (także następna ustawa) są nierozstrzygnięte
+        raise NiepewnyOdczyt("niedomknięty cytat")
+    if poczatek < len(tekst):
+        czesci.append(tekst[poczatek:i])
+    if '"' in tekst[:i]:
+        raise NiepewnyOdczyt("cudzysłowy proste — granice cytatów nierozstrzygnięte")
+    wynik: list[str] = []
+    for c in (x.strip() for x in czesci):
+        if not c:
+            continue
+        glowa = c.split("„", 1)[0]
+        nowa = (re.search(r'(?<![\w.])art\.', glowa, re.I) or _JEDNOSTKA_WYZSZA.search(glowa)
+                or re.match(r'\d+[a-z]?\)\s', c))
+        if wynik and not nowa:
+            wynik[-1] = f"{wynik[-1]} {c}"
+        else:
+            wynik.append(c)
+    if wstep:
+        wynik = [f"{wstep} […] {op}" for op in wynik]
+    for op in wynik:
+        glowa = op.split("„", 1)[0]
+        # przyimek lub spójnik po indeksie („art. 385 1 w § 1”, „576 1 i 576 2”) to nie litera indeksu
+        if re.search(r'(?<![\w.])art\.\s*\d+[a-z]*\s+\d+\s+(?!(?:w|i|z|o|oraz|lub)\b)[a-z]\b(?!\.\s*\d)',
+                     glowa, re.I):
+            raise NiepewnyOdczyt("niejednoznaczny zapis indeksu artykułu (np. „131 1 a”)")
+        if re.search(r'brzmieni\w*\s*:', glowa) and "„" not in op:
+            raise NiepewnyOdczyt("„otrzymuje brzmienie:” bez cytowanego brzmienia")
+    return wynik
+
+
+_SUP = "¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ"
+_SUP_NA_ZWYKLE = str.maketrans("¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ", "1234567890abcdefghijklmnoprstuvwxyz")
+_SEP_ART = r'(?:,|\bi\b|\boraz\b|\blub\b|[–-])'
+# numer artykułu w tekście nowelizacji: „5”, „12a”, „6¹”, „6[1]”, „385 5” (indeks górny po zdjęciu znaczników HTML)
+_NR_ART = (rf'\d+[a-z]*(?:\s?[{_SUP}]+|\s*\[\d+[a-z]*\]|\s*\(\d+[a-z]*\)|\s*\^\d+[a-z]*'
+           rf'|\s\d+[a-z]?(?=\s|[,.;:)–-]|$))?')
+# po numerze artykułu początek indeksu, którego wzorzec nie przyjął („131[1a;”, „131^”) — zapis uszkodzony
+_RESZTA_INDEKSU = re.compile(r'\s*[\[^]|\(\d')   # litera po „[5]” to brak spacji w HTML ELI, nie indeks
+_WYLICZENIE = re.compile(rf'(?<![\w.])art\.\s*(?:art\.\s*)?({_NR_ART}(?:\s*{_SEP_ART}\s*{_NR_ART})*)', re.I)
+_NAGLOWEK_ART = re.compile(rf'(?<![\w.])Art\.\s*({_NR_ART})\s*\.')
+_KLUCZ_ART = re.compile(rf'(\d+)([a-z]*)(?:\s?([{_SUP}]+)|\s*[\[(](\d+[a-z]*)[\])]|\s*\^(\d+[a-z]*)|\s(\d+[a-z]?))?')
+
+
+def _klucz_art(x: str) -> tuple | None:
+    """Numer artykułu → klucz porównywalny (podstawa, litery, indeks): „6¹” = „6[1]” = „6 1” = (6, '', (1, 1, '')).
+    None, gdy to nie numer artykułu."""
+    m = _KLUCZ_ART.fullmatch((x or "").strip().lower())
+    if not m:
+        return None
+    ind = (m.group(3) or "").translate(_SUP_NA_ZWYKLE) or m.group(4) or m.group(5) or m.group(6) or ""
+    cyfry = re.match(r'\d*', ind).group()
+    return (int(m.group(1)), m.group(2), (1, int(cyfry or 0), ind[len(cyfry):]) if ind else (0, 0, ""))
+
+
+def _art_w_glowie(glowa: str, art: str) -> bool:
+    """Czy głowa przepisu zmieniającego wymienia artykuł — także w wyliczeniu („w art. 5, 6 i 7”)
+    i zakresie („art. 12–15”, „art. 576 1 –576 5”). Zakres obejmuje artykuł, gdy leży między jego końcami."""
+    cel = _klucz_art(art)
+    if cel is None:
+        return False
+    for m in _WYLICZENIE.finditer(glowa):
+        if _RESZTA_INDEKSU.match(glowa, m.end()):
+            raise NiepewnyOdczyt("niepełny zapis indeksu artykułu (np. „131[1a”)")
+        czesci = re.split(rf'\s*({_SEP_ART})\s*', m.group(1), flags=re.I)
+        pozycje, separatory = czesci[0::2], czesci[1::2]
+        for i, poz in enumerate(pozycje):
+            k = _klucz_art(poz)
+            if k is None:
+                continue
+            if k == cel:
+                return True
+            if i > 0 and separatory[i - 1] in "–-":
+                lo = _klucz_art(pozycje[i - 1])
+                if lo is not None and lo <= cel <= k:
+                    return True
+    return False
+
+
+_JEDNOSTKA_WYZSZA = re.compile(r'(?i)\b(?:rozdzia\w*|dzia\w*|oddzia\w*|tytu\w*|ksi[ęe]g\w*)\s+[\dIVXLC]+[a-z]*[¹²³⁴⁵⁶⁷⁸⁹⁰ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]*\b')
+
+
+def _zmienia_cale_jednostki(segment: str) -> bool:
+    """Nowelizacja zastępuje albo uchyla CAŁY rozdział/dział (głowa bez artykułów) — taka zmiana może dotyczyć
+    artykułu, którego treść nie pada w nowelizacji (np. uchylenie rozdziału)."""
+    return any(_JEDNOSTKA_WYZSZA.search(op.split("„", 1)[0])
+               and re.search(r'otrzymuj|dodaje\s+się|uchyla\s+się', op.split("„", 1)[0])
+               for op in _operacje(segment))
+
+
+def _calosciowo(segment: str) -> bool:
+    """Zmiana całościowa (wyrazy w całej ustawie, nowe brzmienie rozdziału/działu) — liczona WYŁĄCZNIE na
+    operacjach tej ustawy (`_operacje`), nie na surowym segmencie: przy nierównych cudzysłowach z HTML ELI
+    segment bywa rozciągnięty na następne ustawy nowelizacji i cudze „w całej ustawie” dawało fałszywy alarm."""
+    try:
+        return _calosciowa(" ".join(_operacje(segment))) or _zmienia_cale_jednostki(segment)
+    except NiepewnyOdczyt:
+        return False
+
+
+def _w_zmienionej_jednostce(glowa: str, pkt: str, art: str) -> bool:
+    """Zmiana CAŁEJ jednostki wyższego rzędu z nową treścią („rozdział IIc otrzymuje brzmienie: „Rozdział IIc …
+    Art. 67¹⁸. …””): artykuł jest objęty tylko wtedy, gdy NAGŁÓWEK jednostki w nowej treści („Art. 67¹⁸.”)
+    ma dokładnie jego numer. Odesłanie w treści („zgodnie z art. 900”) ani zakres liczony po numerze bazowym
+    nie rozstrzygają (przegląd bramki 2026-12-20). Artykuły usunięte przez zastąpienie rozdziału (są w starej
+    strukturze, nie ma ich w nowej) zgłasza `_zmienia_cale_jednostki` jako zmianę, która „mogła dotyczyć”."""
+    if not (_JEDNOSTKA_WYZSZA.search(glowa) and re.search(r'otrzymuj|dodaje\s+się', glowa)):
+        return False
+    cel = _klucz_art(art)
+    return cel is not None and any(_klucz_art(n) == cel for n in _NAGLOWEK_ART.findall(pkt[len(glowa):]))
+
+
+def przepisy_zmieniajace(segment: str, art: str) -> list[str]:
+    """Dosłowne przepisy nowelizacji wymieniające artykuł — z części zmieniającej naszą ustawę (`_segment`).
+    Punkt wykazu trafia do wyniku, gdy jego CZĘŚĆ PRZED cudzysłowem wymienia artykuł (także w wyliczeniu lub
+    zakresie: „w art. 26: a) …”, „w art. 5, 6 i 7 …”, „uchyla się art. 12–15”) albo gdy zmienia cały rozdział,
+    a nagłówek jednostki w nowej treści ma numer artykułu; wzmianka w treści nowego przepisu nie wystarcza.
+    Etap 1 (2026-12-20): tekst dla czytającego, bez ustalania brzmienia po zmianach."""
+    wynik = []
+    for pkt in _operacje(segment):
+        glowa = pkt.split("„", 1)[0]
+        if _art_w_glowie(glowa, art) or _w_zmienionej_jednostce(glowa, pkt, art):   # jeden parser numerów
+            pkt = re.sub(r'\s+', ' ', _STOPKA_DZU.sub(' ', pkt)).strip().rstrip(";").rstrip()
+            if len(pkt) > _MAKS_PRZEPIS:
+                pkt = pkt[:_MAKS_PRZEPIS].rstrip() + " … [UCIĘTO — pełny tekst w nowelizacji]"
+            wynik.append(pkt)
+    return wynik
+
+
 async def _tekst_nowelizacji(c: httpx.AsyncClient, ident: str) -> str | None:
     """Treść nowelizacji: HTML, a gdy API daje tylko PDF (Dz.U. od 2025 r.) —
     warstwa tekstowa PDF przez pdftotext."""
@@ -256,8 +576,149 @@ async def _tekst_nowelizacji(c: httpx.AsyncClient, ident: str) -> str | None:
     return await asyncio.to_thread(pdf_tj._warstwa, pdf, pdf.with_suffix(".txt"))
 
 
-def _rozdzial(raw_html: str, art: str) -> str | None:
-    """Numer rozdziału, w którym stoi artykuł (wg znaczników HTML tekstu)."""
+_RE_POLA_NOWEL = re.compile(r'nowelizacje_po_tj=([^;\s]+); nowelizacje_oczekujace=([^;\s]+)')
+_MAKS_NOWEL = 6      # ile nowelizacji po t.j. czytamy w trybie domyślnym; więcej → odesłanie do na_dzien
+# limit OCZEKIWANIA odpowiedzi głównej na dodatek „przepisy zmieniające”. Parsowanie idzie w wątku
+# (asyncio.to_thread), więc limit działa także przy dużym dokumencie; rozpoczęty wątek i pdftotext
+# (własny limit 120 s) kończą pracę w tle — wynik po limicie nie trafia do odpowiedzi
+_BUDZET_S = 75.0
+
+
+def _nowele_z_pol(odpowiedz: str) -> list[tuple[str, str, bool]]:
+    """(id, data ISO, czy_oczekuje) z pól [dla modelu] odpowiedzi trybu domyślnego."""
+    m = _RE_POLA_NOWEL.search(odpowiedz)
+    if not m:
+        return []
+    out = []
+    for grupa, oczek in ((m.group(1), False), (m.group(2), True)):
+        for x in grupa.split(","):
+            if "@" in x:
+                ident, data = x.split("@", 1)
+                out.append((ident, data, oczek))
+    return out
+
+
+def dolacz_sekcje(odpowiedz: str, sekcja: str, pole: str) -> str:
+    """Sekcja tekstowa przed linią [dla modelu] + pole przepisy_zmieniajace=… w tej linii."""
+    przed, _, po = odpowiedz.rpartition("\n\n[dla modelu] ")
+    return f"{przed}{sekcja}\n\n[dla modelu] {pole}; {po}" if przed else odpowiedz + sekcja
+
+
+def _temat_ustawy(tytul: str) -> str:
+    """„Ustawa z dnia 5 lipca 2018 r. o krajowym systemie cyberbezpieczeństwa” → „o krajowym systemie …”."""
+    return re.sub(r'^.*?z dnia \d{1,2} \w+ \d{4} r\.\s*[–-]?\s*', '', tytul or "").strip()
+
+
+_UWAGA_KONCOWA = ("Brzmienia po zmianach NIE ustalam: sprawdź pełny tekst każdej nowelizacji (przepisy przejściowe, "
+                  "wyjątki w przepisie o wejściu w życie); tekst jednolity mógł już uwzględniać część tych zmian.")
+
+
+async def _segment_nowelizacji(c: httpx.AsyncClient, ident: str, ident_aktu: str, data_ustawy: str,
+                               temat: str) -> tuple[str | None, str, str]:
+    """(segment, status, rodzaj źródła). status: ok | brak_dokumentu | brak_fragmentu | blad. Do pamięci
+    podręcznej trafia tylko wynik ustalony (tekst został pobrany); chwilowy błąd pobrania nie jest zapamiętywany."""
+    klucz = (ident, ident_aktu, temat)   # osobny słownik niż `_segmenty` trybu na_dzień (tam segment bez tematu)
+    meta = await _meta(c, ident)
+    zrodlo = "tekst HTML z ELI" if meta.get("textHTML") else "NIEURZĘDOWY odczyt PDF (pdftotext)"
+    hit = _segmenty_tematu.get(klucz)
+    if hit and time.monotonic() - hit[0] < (_TTL if hit[1] else _TTL_BRAKU):
+        return hit[1], ("ok" if hit[1] else "brak_fragmentu"), zrodlo
+    tekst = await _tekst_nowelizacji(c, ident)
+    if not tekst:
+        return None, "brak_dokumentu", zrodlo
+    seg = await asyncio.to_thread(_segment, tekst, data_ustawy, temat, bool(meta.get("textHTML")))
+    _segmenty_tematu[klucz] = (time.monotonic(), seg)   # brak fragmentu krócej: strona błędu z HTTP 200 nie zatruwa cache
+    return seg, ("ok" if seg else "brak_fragmentu"), zrodlo
+
+
+async def _wiersz_nowelizacji(c: httpx.AsyncClient, ident: str, data: str, oczek: bool, art: str,
+                              ident_aktu: str, data_ustawy: str, temat: str) -> tuple[str, str]:
+    """(wiersz tekstu, kod pola) dla jednej nowelizacji."""
+    kiedy = (f"{_data_pl(data)} (data jeszcze przyszła)" if oczek else _data_pl(data))
+    seg, status, zrodlo = await _segment_nowelizacji(c, ident, ident_aktu, data_ustawy, temat)
+    pdf = f"https://api.sejm.gov.pl/eli/acts/{ident}/text.pdf"
+    naglowek = (f"• {_adres(ident)} — data zmian tej ustawy wg wykazu ELI: {kiedy}; terminu wejścia w życie "
+                f"przytoczonego przepisu nie ustalono — sprawdź przepis końcowy i wyjątki; źródło: {zrodlo}; pełny tekst: {pdf}")
+    if seg is None:
+        powod = ("nie udało się pobrać tekstu nowelizacji" if status == "brak_dokumentu"
+                 else "nie ustalono jednoznacznie części zmieniającej tę ustawę (inny tytuł albo kilka ustaw tej samej daty)")
+        return f"{naglowek}\n  → {powod}; art. {art} niesprawdzony.", f"{ident}:nieodczytana"
+    try:
+        przepisy = await asyncio.to_thread(przepisy_zmieniajace, seg, art)
+    except NiepewnyOdczyt as e:
+        return (f"{naglowek}\n  → odczyt niepewny ({e}) — nie przytaczam wycinka; art. {art} niesprawdzony, "
+                "przeczytaj pełny tekst nowelizacji."), f"{ident}:niepewny"
+    ucieto = any("[UCIĘTO" in p for p in przepisy)
+    if przepisy:
+        return (f"{naglowek}\n" + "\n".join(f"  {x}" for x in przepisy)
+                + ("\n  → przepis ucięty — przeczytaj pełny tekst nowelizacji." if ucieto else "")), \
+            f"{ident}:wymienia" + (":ucieto" if ucieto else "")
+    if await asyncio.to_thread(_calosciowo, seg):
+        return (f"{naglowek}\n  → nie rozpoznano przepisu dotyczącego art. {art}, ale nowelizacja zmienia ustawę "
+                "całościowo albo zastępuje całe rozdziały — może go dotyczyć."), f"{ident}:calosciowa"
+    return (f"{naglowek}\n  → nie rozpoznano przepisu dotyczącego art. {art} (nie wykluczam zmiany pośredniej ani nierozpoznanego "
+            "zapisu)."), f"{ident}:nie_rozpoznano"
+
+
+async def dopisz_przepisy_zmieniajace(info: dict, art: str, odpowiedz: str) -> str:
+    """Tryb domyślny (etap 1, 2026-12-20): gdy po tekście jednolitym weszły w życie (albo czekają) nowelizacje,
+    pod brzmieniem z t.j. dopisujemy DOSŁOWNE przepisy każdej z nich dotyczące artykułu — z datą zmian tej
+    ustawy wg wykazu ELI. Brzmienia po zmianach nie ustalamy. Tylko dla ustaw; łączny budżet czasu `_BUDZET_S`;
+    każda nowelizacja osobno (awaria jednej nie przerywa następnych)."""
+    nowele = _nowele_z_pol(odpowiedz)
+    if not nowele or "[dla modelu]" not in odpowiedz or not re.match(r'\d+', art or ""):
+        return odpowiedz
+    if len(nowele) > _MAKS_NOWEL:
+        return dolacz_sekcje(
+            odpowiedz, f"\n\nPrzepisy zmieniające: po tym tekście jednolitym jest {len(nowele)} nowelizacji — nie "
+            "przytaczam ich treści; możesz użyć verify_article z na_dzien (narzędzie spróbuje ustalić brzmienie "
+            "i wskaże niepewności).", "przepisy_zmieniajace=pominiete_za_duzo")
+    start = time.monotonic()
+    wiersze, pola = [], []
+    async with httpx.AsyncClient(timeout=40, follow_redirects=True) as c:
+        ident_aktu = f"{info['pub']}/{info['year']}/{info['pos']}"
+        try:
+            meta = await asyncio.wait_for(_meta(c, ident_aktu), _BUDZET_S)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("przepisy zmieniajace meta blad=%s", type(e).__name__)
+            return dolacz_sekcje(odpowiedz, "\n\nPrzepisy zmieniające: nie sprawdzono (metadane aktu niedostępne: "
+                                 f"{type(e).__name__}).", "przepisy_zmieniajace=blad_metadanych")
+        tytul = meta.get("title") or ""
+        data_m = re.search(r'z dnia (\d{1,2} \w+ \d{4} r\.)', tytul)
+        if not data_m or not re.match(r'(?i)\s*(ustawa|kodeks)\b', tytul):
+            return dolacz_sekcje(odpowiedz, "\n\nPrzepisy zmieniające: dodatek obsługuje tylko ustawy — dla tego aktu "
+                                 "nie sprawdzono nowelizacji po tekście jednolitym.",
+                                 "przepisy_zmieniajace=nieobslugiwane_nie_ustawa")
+        temat = _temat_ustawy(tytul)
+        for ident, data, oczek in nowele:
+            zostalo = _BUDZET_S - (time.monotonic() - start)
+            try:
+                if zostalo <= 1:
+                    raise asyncio.TimeoutError
+                wiersz, pole = await asyncio.wait_for(
+                    _wiersz_nowelizacji(c, ident, data, oczek, art, ident_aktu, data_m.group(1), temat), zostalo)
+            except asyncio.TimeoutError:
+                wiersz, pole = (f"• {_adres(ident)} — niesprawdzona (przekroczono limit czasu dodatku); pełny tekst: "
+                                f"https://api.sejm.gov.pl/eli/acts/{ident}/text.pdf"), f"{ident}:limit_czasu"
+            except Exception as e:  # noqa: BLE001 — jedna nowelizacja nie przerywa pozostałych
+                logger.warning("przepisy zmieniajace %s blad=%s", ident, type(e).__name__)
+                wiersz, pole = (f"• {_adres(ident)} — niesprawdzona ({type(e).__name__}); pełny tekst: "
+                                f"https://api.sejm.gov.pl/eli/acts/{ident}/text.pdf"), f"{ident}:blad"
+            wiersze.append(wiersz)
+            pola.append(pole)
+    sekcja = (f"\n\nSprawdzenie nowelizacji po tym tekście jednolitym pod kątem art. {art} (wycinki, w których pada "
+              "numer artykułu — dosłownie z tekstu nowelizacji; samo wymienienie numeru nie przesądza, że zmieniono "
+              "jego treść; wiążący jest tekst w Dz.U.):\n" + "\n".join(wiersze) + "\n" + _UWAGA_KONCOWA)
+    return dolacz_sekcje(odpowiedz, sekcja, "przepisy_zmieniajace=" + ",".join(pola))
+
+
+def _data_pl(iso: str) -> str:
+    d = _data(iso)
+    return f"{d:%d.%m.%Y}" if d else (iso or "data nieznana")
+
+
+def _pozycja_art(raw_html: str, art: str) -> int:
+    """Pozycja znacznika artykułu w HTML tekstu jednolitego (-1, gdy go nie ma)."""
     klucz = core._kanon_art(art)
     poz = raw_html.find(f'data-id="arti_{klucz}"') if klucz else -1
     if poz < 0 and klucz and re.search(r'_\d+[a-z]+$', klucz):  # t.j. 2024: „arti_131_1_a”
@@ -265,24 +726,49 @@ def _rozdzial(raw_html: str, art: str) -> str | None:
     if poz < 0 and klucz and klucz.isdigit():  # artykuł bez własnego znacznika: nagłówek w tekście
         m = re.search(rf'Art\.(?:\s|&nbsp;)*{klucz}\s*\.', raw_html)
         poz = m.start() if m else -1
+    return poz
+
+
+def _rozdzial(raw_html: str, art: str) -> str | None:
+    """Numer rozdziału, w którym stoi artykuł (wg znaczników HTML tekstu)."""
+    return ((_struktura(raw_html, art) or {}).get("chpt") or "").replace(" ", "") or None
+
+
+def _struktura(raw_html: str, art: str) -> dict | None:
+    """Jednostki wyższego rzędu, w których stoi artykuł, wg znaczników HTML tekstu jednolitego:
+    {"book": …, "titl": …, "bran": …, "chpt": …, "schp": …} (księga, tytuł, dział, rozdział, oddział),
+    numer z odstępem zamiast „_” („bran_II_1” → „II 1”), None przy typie, w którym artykuł nie stoi.
+    None, gdy artykułu nie znaleziono albo tekst nie ma znaczników jednostek — położenia nie znamy."""
+    poz = _pozycja_art(raw_html, art)
     if poz < 0:
         return None
-    for m in re.finditer(r'<div class="unit unit_chpt[^"]*" id="[^"]*" data-id="chpt_([^"]+)"', raw_html):
-        if m.start() < poz < core._koniec_div(raw_html, m.start()):
-            return m.group(1).replace("_", "")
-    return None
+    if not re.search(r'data-id="(?:book|titl|bran|chpt|schp)_', raw_html):
+        return None    # tekst bez znaczników jednostek: nie wiemy, czy artykuł stoi w dziale
+    wynik = dict.fromkeys(("book", "titl", "bran", "chpt", "schp"))
+    for m in re.finditer(r'<div class="unit unit_(book|titl|bran|chpt|schp)[^"]*" id="[^"]*" data-id="\1_([^"]+)"',
+                         raw_html[:poz]):
+        if wynik[m.group(1)] is None and poz < core._koniec_div(raw_html, m.start()):
+            wynik[m.group(1)] = m.group(2).replace("_", " ")
+    return wynik
 
 
 async def _nowelizacje(c: httpx.AsyncClient, meta: dict, od: _dt.date, do: _dt.date,
                        art: str, sprawdzaj: bool, rozdzial: str | None = None,
-                       ogloszone_do: _dt.date | None = None) -> list[dict]:
+                       ogloszone_do: _dt.date | None = None,
+                       bez_daty: list[dict] | None = None, struktura: dict | None = None) -> list[dict]:
     """Nowelizacje ustawy wchodzące w życie w (od, do], z datą i — gdy sprawdzaj —
     informacją, czy wymieniają artykuł albo jego rozdział (None = nie dało się
-    sprawdzić)."""
+    sprawdzić). Z listą `bez_daty` dopisuje do niej nowelizacje, dla których wykaz ELI
+    nie podaje daty zmian (np. wejście warunkowe, np. ustawa o systemie EES), ogłoszone
+    najpóźniej `do` — przeczytane tak samo, z polem data=None."""
     data_ustawy = re.search(r'z dnia (\d{1,2} \w+ \d{4} r\.)', meta.get("title") or "")
+    temat = _temat_ustawy(meta.get("title") or "")
     out = []
     wpisy = [(ent, _data(ent.get("date"))) for ent in (meta.get("references") or {}).get("Akty zmieniające", [])]
-    wpisy = [(ent, d) for ent, d in wpisy if d and od < d <= do]
+    if bez_daty is not None:
+        wpisy = [(ent, d) for ent, d in wpisy if d is None or od < d <= do]
+    else:
+        wpisy = [(ent, d) for ent, d in wpisy if d and od < d <= do]
     if ogloszone_do:  # wstępnie po roku z adresu (DU/RRRR/poz.), dokładnie po dacie ogłoszenia niżej
         wpisy = [(ent, d) for ent, d in wpisy
                  if not re.match(r'\w+/(\d{4})/', ent["id"]) or int(ent["id"].split("/")[1]) <= ogloszone_do.year]
@@ -290,7 +776,8 @@ async def _nowelizacje(c: httpx.AsyncClient, meta: dict, od: _dt.date, do: _dt.d
     for ent, d in wpisy:
         poz = {"id": ent["id"], "data": d, "wymienia": None, "nowe_brzmienie": None, "uchyla": False,
                "calosciowa": False, "wejscie_aktu": None, "ogloszenie": None}
-        if sprawdzaj or ogloszone_do:
+        m = None    # po błędzie pobrania nie mogą zostać metadane poprzedniej nowelizacji
+        if sprawdzaj or ogloszone_do or d is None:
             # data z wykazu dotyczy zmian TEJ ustawy; cała nowelizacja może wejść
             # w życie wcześniej (np. ustawa o AI: całość 11.08.2026, rozdział
             # „Zmiany w przepisach” 28.10.2026)
@@ -302,6 +789,10 @@ async def _nowelizacje(c: httpx.AsyncClient, meta: dict, od: _dt.date, do: _dt.d
                 pass
             if ogloszone_do and poz["ogloszenie"] and poz["ogloszenie"] > ogloszone_do:
                 continue
+            if d is None:   # „announcementDate” ustawy to data uchwalenia; w Dz.U. ogłoszono ją później
+                poz["ogloszenie"] = _data(m.get("promulgation")) if m else None
+            if d is None and poz["ogloszenie"] and poz["ogloszenie"] > do:
+                continue    # ogłoszona po tym dniu: wtedy jeszcze nie obowiązywała
         if sprawdzaj and data_ustawy:
             kl = (ent["id"], meta.get("ELI") or "")
             if kl not in _segmenty:
@@ -309,16 +800,22 @@ async def _nowelizacje(c: httpx.AsyncClient, meta: dict, od: _dt.date, do: _dt.d
                 try:
                     tekst = await _tekst_nowelizacji(c, ent["id"])
                     if tekst:
-                        _segmenty[kl] = _segment(tekst, data_ustawy.group(1))
-                except (httpx.HTTPError, OSError, subprocess.SubprocessError) as e:
+                        _segmenty[kl] = _segmenty_ustawy(tekst, data_ustawy.group(1), temat)
+                except (httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError) as e:
                     logger.warning("nowelizacja %s blad=%s", ent["id"], type(e).__name__)
-            seg = _segmenty[kl]
-            if seg is not None:
+            if _segmenty[kl] is not None:
+                seg, cytaty = _segmenty[kl]
                 poz["wymienia"] = _wymienia(seg, art) or bool(
                     rozdzial and re.search(rf'(?i)rozdzia\w*\s+{re.escape(rozdzial)}(?![\d\w])', seg))
                 poz["nowe_brzmienie"] = _nowe_brzmienie(seg, art)
                 poz["uchyla"] = _uchyla(seg, art, rozdzial)
-                poz["calosciowa"] = _calosciowa(seg)
+                poz["calosciowa"] = _calosciowa(seg) or _cala_jednostka(seg, struktura)
+                if not poz["wymienia"] and (_wymienia(cytaty, art) or _calosciowa(cytaty)
+                                            or _cala_jednostka(cytaty, struktura)):
+                    poz["wymienia"] = None    # zmiana innej nowelizacji: możliwa, termin nieznany
+        if d is None:
+            bez_daty.append(poz)
+            continue
         out.append(poz)
     return sorted(out, key=lambda p: p["data"])
 
@@ -358,7 +855,13 @@ def _taki_sam(a: str, b: str) -> bool:
     # i bez adnotacji narzędzia o naprawionym numerze (⚠ Źródło drukuje numer…)
     bez = lambda s: re.sub(r'\n\n⚠ Źródło drukuje numer[^\n]*', '',  # noqa: E731
                            re.sub(r'^\s*Art\.\s*\S+?\s*\.', '', s or ""))
-    return "".join(pdf_tj.tokeny(bez(a))) == "".join(pdf_tj.tokeny(bez(b)))
+    return pdf_tj.klucz_porownania(bez(a)) == pdf_tj.klucz_porownania(bez(b))
+
+
+def _dotyka(p: dict) -> bool:
+    """Czy nowelizacja mogła zmienić artykuł: wymienia go, uchyla albo zmienia całą ustawę;
+    nowelizacja nieprzeczytana (wymienia=None) też — nie wiemy, że go nie zmienia."""
+    return p["wymienia"] is not False or p["uchyla"] or p["calosciowa"]
 
 
 async def _akt_ue_na_dzien(act: str, dzien: _dt.date) -> dict | str | None:
@@ -460,25 +963,51 @@ async def verify_article_na_dzien(citation: str, na_dzien: str) -> str:
         dzis = _dt.date.today()
         przyszly = dzien > dzis
         okno_do = nast["data"] if nast else dzien
-        rozdzial = _rozdzial(_html_tj.get(baza["id"], ""), art) if baza["html"] else None
+        struktura = _struktura(_html_tj.get(baza["id"], ""), art) if baza["html"] else None
+        rozdzial = ((struktura or {}).get("chpt") or "").replace(" ", "") or None
+        bez_daty: list[dict] = []
         lista = await _nowelizacje(c, meta, baza["data"], max(okno_do, dzien), art, sprawdzaj=True,
-                                   rozdzial=rozdzial)
+                                   rozdzial=rozdzial, bez_daty=bez_daty, struktura=struktura)
         # na dziś i na przyszłość: zmiany już ogłoszone, które wejdą w życie później
         zapowiedzi = (await _nowelizacje(c, meta, max(okno_do, dzien), _dt.date.max, art, sprawdzaj=True,
-                                         rozdzial=rozdzial) if dzien >= dzis else [])
+                                         rozdzial=rozdzial, struktura=struktura) if dzien >= dzis else [])
         # Kolejny t.j. może drukować z wyprzedzeniem zmiany ogłoszone przed nim, a wchodzące
         # w życie po nim (k.p.c. art. 560²–560¹² w t.j. z 07.08.2020, Dz.U. 2020 poz. 956 od 30.11.2020)
         wyprzedzone = []
         if nast and not zapowiedzi:
             wyprzedzone = await _nowelizacje(c, meta, okno_do, _dt.date.max, art, sprawdzaj=True,
-                                             rozdzial=rozdzial, ogloszone_do=nast["data"])
+                                             rozdzial=rozdzial, ogloszone_do=nast["data"], struktura=struktura)
             wyprzedzone = [p for p in wyprzedzone if p["ogloszenie"] and p["wymienia"] is not False]
             zapowiedzi = wyprzedzone
     zapowiedziane_uchylenie = next((p for p in zapowiedzi if p["uchyla"]), None)
     do_dnia = [p for p in lista if p["data"] <= dzien]
     po_dniu = [p for p in lista if p["data"] > dzien] + wyprzedzone
 
+    # Nowelizacje bez daty w wykazie ELI (np. wejście warunkowe), które mogły dotknąć artykułu: nie wiemy, po
+    # której stronie dnia weszły w życie. Ogłoszone do tego dnia podważają każde ustalenie; ogłoszone później
+    # mogły zmienić tylko kolejny tekst jednolity, więc podważają ustalenie oparte na nim.
+    bez_daty_dotyka = [p for p in bez_daty if _dotyka(p)]
+
+    def _drugie_brzmienie(ktory: str, wpis: dict, stan: str, tekst: str | None) -> str:
+        tresc = {"ok": tekst, "brak": f"(w tym tekście nie ma {ref})",
+                 "nie_obowiazuje": "(artykuł wydrukowany z wyprzedzeniem)"}.get(stan, f"({tekst})")
+        return f"\n\nBrzmienie w {ktory} tekście ({_zrodlo(wpis)}):\n{tresc}"
+
     def wynik(ustalenie: str, kod: str, wpis: dict, stan: str, tekst: str | None, dodatek: str = "") -> str:
+        z_kolejnego = wpis is nast or "kolejny" in kod or kod == "potwierdzone_brak_artykulu"
+        niepewne = [p for p in bez_daty_dotyka
+                    if z_kolejnego or p["ogloszenie"] is None or p["ogloszenie"] <= dzien]
+        if niepewne and kod != "nieustalone":
+            ustalenie = (f"nieustalone — zmiany z nowelizacji: {', '.join(_adres(p['id']) for p in niepewne)} mogą "
+                         f"dotyczyć {ref}, a wykaz ELI nie podaje daty ich wejścia w życie. "
+                         f"Przy pominięciu tych zmian: {ustalenie}")
+            kod = "nieustalone"
+            if nast and not (stan_b == stan_n == "ok" and _taki_sam(tekst_b, tekst_n)):
+                dodatek = (_drugie_brzmienie("poprzednim", baza, stan_b, tekst_b) if wpis is nast
+                           else _drugie_brzmienie("kolejnym", nast, stan_n, tekst_n))
+        elif niepewne:
+            ustalenie += (f" Zmiany bez daty wejścia w życie w wykazie ELI, które mogą dotyczyć {ref}: "
+                          f"{', '.join(_adres(p['id']) for p in niepewne)}.")
         # o stanie w danym dniu mówimy wprost tylko przy ustaleniu, nie przy „nieustalone”
         pewne = kod != "nieustalone"
         if stan == "brak":
@@ -507,17 +1036,31 @@ async def verify_article_na_dzien(citation: str, na_dzien: str) -> str:
                    f"{zapowiedziane_uchylenie['data']:%d.%m.%Y}." if zapowiedziane_uchylenie else "")
                 + f"\n\n[dla modelu] na_dzien={dzien.isoformat()}; ustalenie={kod}; "
                 + (f"uchylenie_od={zapowiedziane_uchylenie['data'].isoformat()}; " if zapowiedziane_uchylenie else "")
-                + f"cytuj_jako=„{ref} {nazwa} w brzmieniu na dzień {dzien:%d.%m.%Y}, {_zrodlo(wpis)}”")
+                + (f"cytuj_jako=„{ref} {nazwa} w brzmieniu sprzed uchylenia, {_zrodlo(wpis)}” "
+                   f"(w dniu {dzien:%d.%m.%Y} artykuł nie obowiązuje)"
+                   if kod == "ustalone_uchylony" else
+                   f"cytuj_jako=„{ref} {nazwa} w brzmieniu na dzień {dzien:%d.%m.%Y}, {_zrodlo(wpis)}”"
+                   if pewne else
+                   # nieustalone: brzmienie konkretnego tekstu jednolitego, nie przypisane dniowi
+                   f"cytuj_jako=„{ref} {nazwa}, {_zrodlo(wpis)}” (brzmienie tego tekstu; nie "
+                   f"ustalono, czy obowiązywało w dniu {dzien:%d.%m.%Y})"))
 
     if not do_dnia:
         return wynik(f"potwierdzone — od daty tego tekstu ({baza['data']:%d.%m.%Y}) do "
                      f"{dzien:%d.%m.%Y} nie weszła w życie żadna nowelizacja ustawy.",
                      "potwierdzone_brak_nowelizacji", baza, stan_b, tekst_b)
-    if nast and stan_b == stan_n == "ok" and _taki_sam(tekst_b, tekst_n):
+    # To samo brzmienie w obu tekstach potwierdza dzień tylko wtedy, gdy nie było możliwe
+    # A → B → A: zmiana przed dniem cofnięta po nim. Wystarczy, że po jednej stronie dnia
+    # żadna nowelizacja z okresu nie mogła dotknąć artykułu (Astra, STARE-PILNE z 1.12).
+    if (nast and stan_b == stan_n == "ok" and _taki_sam(tekst_b, tekst_n)
+            and (not any(_dotyka(p) for p in do_dnia) or not any(_dotyka(p) for p in po_dniu))):
         return wynik(f"potwierdzone — artykuł brzmi tak samo w tym tekście i w kolejnym "
-                     f"({_zrodlo(nast)}); nowelizacje z tego okresu go nie zmieniły.",
+                     f"({_zrodlo(nast)}), a po jednej stronie tego dnia w żadnej nowelizacji z okresu "
+                     "nie rozpoznano zmiany tego artykułu (treść przeczytana; rozpoznanie wzmianek "
+                     "o artykule jest heurystyczne).",
                      "potwierdzone_identyczne_w_kolejnym_tj", baza, stan_b, tekst_b)
-    if nast and stan_b == stan_n and stan_b in ("brak", "nie_obowiazuje"):
+    if (nast and stan_b == stan_n and stan_b in ("brak", "nie_obowiazuje")
+            and (not any(_dotyka(p) for p in do_dnia) or not any(_dotyka(p) for p in po_dniu))):
         return wynik(f"potwierdzone — artykułu nie ma ani w tym tekście, ani w kolejnym "
                      f"({_zrodlo(nast)}).", "potwierdzone_brak_artykulu", baza, stan_b, tekst_b)
     # Kolejny t.j. drukujący kilka brzmień (np. tylko przyszłe, z nowelizacji ogłoszonej przed nim)
@@ -527,7 +1070,14 @@ async def verify_article_na_dzien(citation: str, na_dzien: str) -> str:
                      f"weszły w życie najpóźniej {dzien:%d.%m.%Y}, a kolejny tekst je uwzględnia.",
                      "potwierdzone_kolejny_tj", nast, stan_n, tekst_n)
 
-    uchylenie = next((p for p in do_dnia if p["uchyla"]), None)
+    # Rozstrzyga ostatnie uchylenie przed dniem i tylko wtedy, gdy po nim (albo tego samego dnia) żadna
+    # nowelizacja nie mogła artykułu dodać ponownie: „uchylenie → ponowne dodanie” to nie „nie obowiązuje”.
+    # Dotyczy to też tej samej nowelizacji, gdy zawiera nowe brzmienie artykułu (kolejności nie znamy).
+    uchylenie = next((p for p in reversed(do_dnia) if p["uchyla"]), None)
+    if uchylenie and (uchylenie["nowe_brzmienie"]
+                      or any(_dotyka(p) for p in do_dnia
+                             if p is not uchylenie and p["data"] >= uchylenie["data"])):
+        uchylenie = None
     if uchylenie:
         return wynik(f"ustalone z treści nowelizacji — {_adres(uchylenie['id'])}, która weszła w życie "
                      f"{uchylenie['data']:%d.%m.%Y}, uchyla {ref}"
@@ -537,18 +1087,31 @@ async def verify_article_na_dzien(citation: str, na_dzien: str) -> str:
 
     wymieniajace = [p for p in lista + wyprzedzone if p["wymienia"]]
     ostatnia = wymieniajace[-1] if wymieniajace else None
+    # Całe nowe brzmienie przed dniem i to samo w kolejnym tekście: nowelizacje nieprzeczytane
+    # (wymienia=None) też mogły zmienić artykuł między nimi — potwierdzamy tylko, gdy od
+    # wejścia nowego brzmienia do dnia ALBO od dnia do kolejnego tekstu żadna nie mogła go
+    # dotknąć (Astra 6.12: inaczej A → B → A z nowelami nieprzeczytanymi przechodziło).
+    pozniej = [p for p in lista + wyprzedzone
+               if ostatnia and p is not ostatnia and p["data"] >= ostatnia["data"]]
     if (nast and stan_n == "ok" and ostatnia and all(p["data"] <= dzien for p in wymieniajace)
-            and ostatnia["nowe_brzmienie"] and _taki_sam(ostatnia["nowe_brzmienie"], tekst_n)):
+            and ostatnia["nowe_brzmienie"] and _taki_sam(ostatnia["nowe_brzmienie"], tekst_n)
+            and (not any(_dotyka(p) for p in pozniej if p["data"] <= dzien)
+                 or not any(_dotyka(p) for p in pozniej if p["data"] > dzien))):
         return wynik(f"potwierdzone — {_adres(ostatnia['id'])} (w życie {ostatnia['data']:%d.%m.%Y}, przed tym "
                      f"dniem) nadała {ref} całe nowe brzmienie, a kolejny tekst ({_zrodlo(nast)}) ma to samo "
-                     "brzmienie, więc późniejsze nowelizacje artykułu nie zmieniły.",
+                     "brzmienie, a po jednej stronie tego dnia w żadnej późniejszej nowelizacji nie "
+                     "rozpoznano zmiany tego artykułu (rozpoznanie jest heurystyczne).",
                      "potwierdzone_brzmieniem_z_nowelizacji", nast, stan_n, tekst_n)
-    if nast and stan_n != "niejednoznaczne" and wymieniajace and all(p["data"] <= dzien for p in wymieniajace):
+    # „Ustalone z treści nowelizacji” też nie może pomijać nowelizacji nieprzeczytanych: brzmienie
+    # z kolejnego tekstu tylko gdy po dniu nic nie mogło artykułu zmienić (cofnąć), brzmienie
+    # sprzed dnia tylko gdy przed dniem nic nie mogło go zmienić (Astra 6.12, runda 2).
+    if (nast and stan_n != "niejednoznaczne" and wymieniajace and all(p["data"] <= dzien for p in wymieniajace)
+            and not any(_dotyka(p) for p in po_dniu)):
         return wynik("ustalone z treści nowelizacji (nie potwierdzone) — nowelizacje wymieniające "
                      f"{ref} weszły w życie przed tym dniem, więc podaję brzmienie z kolejnego tekstu. "
                      "Zmiana mogła też dotknąć artykułu pośrednio — sprawdź wykaz poniżej.",
                      "ustalone_z_tresci_nowelizacji", nast, stan_n, tekst_n)
-    if wymieniajace and all(p["data"] > dzien for p in wymieniajace):
+    if wymieniajace and all(p["data"] > dzien for p in wymieniajace) and not any(_dotyka(p) for p in do_dnia):
         return wynik("ustalone z treści nowelizacji (nie potwierdzone) — nowelizacje wymieniające "
                      f"{ref} weszły w życie dopiero po tym dniu, więc podaję brzmienie sprzed nich. "
                      "Zmiana mogła też dotknąć artykułu pośrednio — sprawdź wykaz poniżej.",
@@ -565,13 +1128,16 @@ async def verify_article_na_dzien(citation: str, na_dzien: str) -> str:
                      "pośrednio (definicje, przepisy przejściowe) — sprawdź wykaz poniżej.",
                      "ustalone_bez_zmian_z_tresci_nowelizacji", baza, stan_b, tekst_b)
 
-    dodatek = ""
-    if nast:
-        druga = {"ok": tekst_n, "brak": f"(w tym tekście nie ma {ref})",
-                 "nie_obowiazuje": "(artykuł wydrukowany z wyprzedzeniem)"}.get(stan_n, f"({tekst_n})")
-        dodatek = f"\n\nBrzmienie w kolejnym tekście ({_zrodlo(nast)}):\n{druga}"
+    dodatek = _drugie_brzmienie("kolejnym", nast, stan_n, tekst_n) if nast else ""
+    # To samo brzmienie przed i po nie ustala dnia, gdy po obu jego stronach są nowelizacje,
+    # które mogły dotknąć artykułu: zmiana przed dniem mogła zostać cofnięta po nim (A → B → A).
+    taki_sam = bool(nast and stan_b == stan_n == "ok" and _taki_sam(tekst_b, tekst_n))
     return wynik(f"nieustalone — między tym tekstem a {dzien:%d.%m.%Y} weszły w życie nowelizacje "
-                 "ustawy" + (", a kolejny tekst jednolity ma inne brzmienie" if nast else
+                 "ustawy" + (", a kolejny tekst jednolity ma to samo brzmienie, ale przed tym dniem i "
+                             "po nim weszły w życie nowelizacje, które mogły dotknąć artykułu (rozpoznano "
+                             "możliwą zmianę albo nie udało się sprawdzić ich treści) — zmiana mogła obowiązywać przejściowo"
+                             if taki_sam else
+                             ", a kolejny tekst jednolity ma inne brzmienie" if nast else
                              ", a nowszego tekstu jednolitego jeszcze nie ma")
                  + ". Podaję brzmienie z tekstu przed tym dniem"
                  + (" i z kolejnego" if nast else "") + "; ustal, która nowelizacja zmieniła artykuł.",
