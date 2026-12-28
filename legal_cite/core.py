@@ -126,15 +126,19 @@ _cache: dict[str, str] = {}
 # po tekście, więc wycinanie artykułu idzie najpierw po nich
 _html_cache: dict[str, str] = {}
 _jedn_cache: dict[str, list] = {}
+_jedn_dzien: dict[str, _dt.date] = {}   # klucz aktu → dzień, na który wybrano brzmienia w _jedn_cache
 _odn_cache: dict[str, dict] = {}
 # (klucz aktu, numer po naprawie) → numer, jaki wydrukowało źródło
 _zlepki: dict[tuple[str, str], str] = {}
-# Wyrazy sklejone w samym HTML z ELI (w jednym węźle tekstu), rozdzielone w PDF tego samego t.j.
-# Lista zamknięta form, które nie są słowami: z porównania HTML z PDF ustaw ze słownika
-# (25.12.2026, #17) — 11 miejsc w 7 ustawach, np. art. 65¹ u.r.p., 447 k.p.c., 279 k.p.k., 138o O.p.
+# Wyrazy sklejone w samym HTML z ELI (w jednym węźle tekstu), rozdzielone w PDF albo w innym t.j. tej samej
+# ustawy. Lista zamknięta form, które nie są słowami. Przegląd 27.12.2026: wszystkie 273 teksty HTML ustaw ze
+# słownika, bo pytanie na dzień sięga też do starszych t.j. (#17). Form, które bywają słowami („winnej”,
+# „wjazdach”, „niema”), nie ruszamy; „iw” (od „iwa”) tylko przed „art.”.
 _SKLEJKI_HTML_RE = re.compile(
-    r"(?<!\w)(?:(?:([Ww])(razie|zakresie|przypadku|toku|sprawie)|(z)(dnia)|(rejonowy)(miejsca))(?!\w)"
-    r"|(w)(art\.)(?=\s*\d))")
+    r"(?<!\w)(?:(?:([Ww])(razie|zakresie|przypadku|toku|sprawie|sprawach|celu|związku|okresie|postępowaniu"
+    r"|warunkach|wypadku|terminie|następnym|rolnictwie|tym|życie(?! się))|(z)(dnia)|(o)(którym)|(i)(pkt|zakończono|w(?=\s+art\.))"
+    r"|(rejonowy)(miejsca|dla)|(okręgowy)(jest)|(konsumentów)(wezwie|jest)|(dotyczącym)(europejskiego)"
+    r"|(dokonuje)(nie))(?!\w)|([wi])(art\.)(?=\s*\d))")
 # (klucz aktu, treść artykułu po poprawce) → treść sprzed poprawki
 _przed_poprawka: dict[tuple[str, str], str] = {}
 
@@ -257,8 +261,10 @@ _tj_cache: dict[str, tuple[float, list[dict]]] = {}
 _TJ_TTL = 6 * 3600
 
 
-class AwariaMetadanych(Exception):
-    """ELI nie oddało metadanych aktu (sieć, 5xx, treść, która nie opisuje aktu)."""
+class AwariaMetadanych(ValueError):
+    """ELI nie oddało metadanych aktu (sieć, 5xx, treść, która nie opisuje aktu). http — kod błędu
+    HTTP ostatniej próby; None, gdy skończyła się inaczej."""
+    http: int | None = None
 
 
 async def _pobierz_metadane(c: httpx.AsyncClient, ident: str) -> dict:
@@ -266,21 +272,25 @@ async def _pobierz_metadane(c: httpx.AsyncClient, ident: str) -> dict:
     opisywać TEN akt (pole ELI): przeciążone API oddaje JSON bez tego pola, a akt bez wykazu t.j. wygląda
     jak akt, który nigdy nie miał tekstu jednolitego."""
     url = f"https://api.sejm.gov.pl/eli/acts/{ident}"
-    powod = ""
+    powod, http = "", None
     for proba in range(2):
         if proba:
             await asyncio.sleep(1)
+        http = None
         try:
             r = await (c.get(url, timeout=10) if proba else c.get(url))
             r.raise_for_status()
             meta = r.json()
         except (httpx.HTTPError, ValueError) as e:
             powod = type(e).__name__
+            http = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
             continue
-        if isinstance(meta, dict) and meta.get("ELI") == ident and isinstance(meta.get("references") or {}, dict):
+        if isinstance(meta, dict) and meta.get("ELI") == ident and isinstance(meta.get("references", {}), dict):
             return meta
         powod = "nierozpoznana odpowiedź"
-    raise AwariaMetadanych(f"{ident}: {powod}")
+    awaria = AwariaMetadanych(f"{ident}: {powod}")
+    awaria.http = http
+    raise awaria
 
 
 async def _teksty_jednolite(info: dict) -> list[dict]:
@@ -413,7 +423,7 @@ def _aktualnosc_pl(zmieniajace: list[dict], data_tj: str) -> tuple[str, str, str
         opis_bez_daty = (". Bez daty w wykazie ELI (nie wiadomo, czy i kiedy weszły w życie ani czy t.j. je "
                          "uwzględnia): " + ", ".join(_adres_dz_u(i) for i in bez_daty))
         pole_bez_daty = "; nowelizacje_bez_daty=" + ",".join(bez_daty)
-    if not data_tj:     # bez daty t.j. nie ma z czym porównać wykazu; pusta lista nie znaczy „brak nowelizacji”
+    if not _data_iso(data_tj):     # bez daty t.j. nie ma z czym porównać wykazu; pusta lista nie znaczy „brak nowelizacji”
         return ("nieustalona — API ELI nie podaje daty tego tekstu jednolitego, więc nie wiadomo, które "
                 "nowelizacje weszły w życie po nim" + opis_bez_daty, "nieustalona_brak_daty_tj",
                 "; nowelizacje_po_tj=nieustalone; nowelizacje_oczekujace=nieustalone" + pole_bez_daty)
@@ -444,23 +454,36 @@ def _aktualnosc_pl(zmieniajace: list[dict], data_tj: str) -> tuple[str, str, str
     return tekst, kod, pola
 
 
-async def _fetch_pl(info: dict) -> str | None:
+def _zapomnij_jednostki(key: str) -> None:
+    """Usuwa artykuły aktu i wszystko, co zapisano przy ich wyborze (uwagi, daty, numery, poprawki)."""
+    _jedn_cache.pop(key, None)
+    _jedn_dzien.pop(key, None)
+    for slownik in (_uwagi_jedn, _przyszle_jedn, _zlepki, _przed_poprawka):
+        for k in [k for k in slownik if k[0] == key]:
+            del slownik[k]
+
+
+async def _fetch_pl(info: dict, tj: list[dict] | None = None) -> str | None:
     """Pobiera tekst aktu z najnowszego tekstu jednolitego, który API daje w
     HTML (nie pierwotny z dnia ogłoszenia: `/text.html` pod pozycją oryginału
     zwraca brzmienie z 1964 r.). Gdy najnowszy t.j. jest tylko w PDF, ten
-    HTML jest starszy — o tym decyduje verify_article, nie ta funkcja."""
+    HTML jest starszy — o tym decyduje verify_article, nie ta funkcja.
+
+    O ważności decyduje lista t.j. (_TJ_TTL): tekst i wykaz aktów zmieniających idą zawsze z niej,
+    a w pamięci zostaje tylko wynik przetwarzania tego samego HTML. tj — lista już pobrana przez
+    wywołującego, żeby cała odpowiedź opierała się na jednej."""
     key = _klucz_pl(info)
-    if key in _cache:
-        return _cache[key]
-    for wpis in await _teksty_jednolite(info):
+    for wpis in await _teksty_jednolite(info) if tj is None else tj:
         if not wpis["html"]:
             continue
-        text = _strip_html(wpis["html_text"])
-        _cache[key] = text
-        _html_cache[key] = wpis["html_text"]
+        if key not in _cache or _html_cache.get(key) != wpis["html_text"]:
+            _zapomnij_jednostki(key)
+            _odn_cache.pop(key, None)
+            _cache[key] = _strip_html(wpis["html_text"])
+            _html_cache[key] = wpis["html_text"]
         data = wpis["meta"].get("announcementDate") or ""
         _zrodlo[key] = (wpis["id"], data, wpis["zmieniajace"])
-        return text
+        return _cache[key]
     return None
 
 
@@ -876,7 +899,10 @@ def _wiarygodny(art_text: str) -> bool:
     return litery >= len(body) * 0.3
 
 
-_trzon_cache: dict[int, tuple[int, int]] = {}
+# Kluczem jest tekst, nie id(tekst): adres zwolnionego tekstu dostaje następny i zakres przechodził
+# na inny akt. Tylko ostatnie teksty, bo słownik trzyma je w pamięci.
+_trzon_cache: dict[str, tuple[int, int]] = {}
+_TRZON_MAKS = 2
 
 
 def _trzon_aktu(text: str) -> tuple[int, int]:
@@ -887,9 +913,8 @@ def _trzon_aktu(text: str) -> tuple[int, int]:
     tym, że jego artykuły tworzą najdłuższy rosnący ciąg nagłówków w kolejności
     dokumentu — bloki przejściowe są krótkie i zaczynają numerację od początku.
     """
-    klucz = id(text)
-    if klucz in _trzon_cache:
-        return _trzon_cache[klucz]
+    if text in _trzon_cache:
+        return _trzon_cache[text]
     hd = [(m.start(), int(m.group(1)))
           for m in re.finditer(r'Art\.\s*(\d+)\s*\.', text)]
     if not hd:
@@ -917,7 +942,9 @@ def _trzon_aktu(text: str) -> tuple[int, int]:
         i = poprz[i]
     naj.reverse()
     zakres = (naj[0][0], naj[-1][0] + 4000)
-    _trzon_cache[klucz] = zakres
+    while len(_trzon_cache) >= _TRZON_MAKS:
+        del _trzon_cache[next(iter(_trzon_cache))]
+    _trzon_cache[text] = zakres
     return zakres
 
 
@@ -1281,9 +1308,34 @@ def _wybierz_podjednostki_html(html: str, mapa: dict[str, str], dzis: _dt.date,
 # drukuje „<B>Art. 15. </B>” w akapicie art. 14 ust. 4 i nie daje art. 15 własnej jednostki.
 _STRUKTURA_W_ART_RE = re.compile(
     r'<div class="unit unit_(?:chpt|bran|sect|schp|subchpt|titl|book|part|divi)\b', re.IGNORECASE)
-_OBCY_AKAPIT_RE = re.compile(
-    r'<div data-template="xText"[^>]*\bALIGN="center"[^>]*>.*?</div>'
-    r'|<div data-template="xText"[^>]*>\s*\(Dz\.\s*U\.[^()<]*\)\s*\.?\s*</div>', re.IGNORECASE | re.DOTALL)
+_AKAPIT_CENTER_RE = re.compile(
+    r'<div data-template="xText"[^>]*\bALIGN="center"[^>]*>(.*?)</div>', re.IGNORECASE | re.DOTALL)
+_ZABLAKANY_DZU_RE = re.compile(
+    r'<div data-template="xText"[^>]*>\s*\(Dz\.\s*U\.[^()<]*\)\s*\.?\s*</div>', re.IGNORECASE)
+# samo oznaczenie jednostki z numerem („Rozdział 2”, „DZIAŁ IIda”) albo adnotacja „(oznaczenie rozdziału 1 … uchylone)”
+_NAGLOWEK_JEDNOSTKI_RE = re.compile(
+    r'(?:dział|rozdział|oddział|tytuł|księga|część)\s+(?:[IVXLCDM]+|\d+)[a-z]{0,3}\.?$'
+    r'|\((?=[^()]*(?:uchylon|skreślon))[^()]*(?:rozdział|dział|tytuł|księg|częś|przepis|oznaczeni)[^()]*\)[^()]*$',
+    re.IGNORECASE)
+
+
+def _bez_obcych_akapitow(html: str) -> str:
+    """Usuwa z artykułu wyśrodkowane nagłówki i zabłąkane przypisy. Samo wyśrodkowanie nie wystarcza: ELI środkuje
+    też treść (art. 68 § 1 k.p. w t.j. 2022, wzory w art. 27 u.p.d.o.f.), a jej usunięcie dawało puste „§ 1.”."""
+    def zamien(m: re.Match) -> str:
+        def tekst(h: str) -> str:
+            return re.sub(r'\s+', ' ', _html.unescape(re.sub(r'<[^>]+>', ' ', h))).strip()
+        # przypis stoi po oznaczeniu jednostki; przy odnośniku przed treścią nic nie odcinamy
+        bez_przypisu = re.sub(r'<A\b[^>]*gloss-link.*', '', m.group(1), flags=re.IGNORECASE | re.DOTALL)
+        if not tekst(bez_przypisu):
+            bez_przypisu = m.group(1)
+        # nagłówek jest pogrubiony w całości; zdanie z pogrubionym słowem zostaje
+        niepogrubione = tekst(re.sub(r'<B\b[^>]*>.*?</B>', ' ', bez_przypisu, flags=re.IGNORECASE | re.DOTALL))
+        naglowek = not niepogrubione or _NAGLOWEK_JEDNOSTKI_RE.match(tekst(bez_przypisu))
+        return "" if naglowek else m.group(0)
+    return _ZABLAKANY_DZU_RE.sub("", _AKAPIT_CENTER_RE.sub(zamien, html))
+
+
 _WKLEJONY_ART_RE = re.compile(r'<B\b[^>]*>\s*Art\.(?:\s|&nbsp;)*(\d+[a-z]*)\s*\.\s*</B>', re.IGNORECASE)
 
 
@@ -1295,10 +1347,11 @@ def _jednostki_html(key: str, raw_html: str) -> list[tuple[str, str, _dt.date | 
     W treści artykułu zostaje tylko obowiązujące brzmienie każdej podjednostki
     (uwagi o wyborze w _uwagi_jedn).
     """
-    if key in _jedn_cache:
-        return _jedn_cache[key]
-    mapa = _odnosniki(key, raw_html)
     dzis = _dzis()
+    if key in _jedn_cache and _jedn_dzien.get(key) == dzis:
+        return _jedn_cache[key]
+    _zapomnij_jednostki(key)    # brzmienia zależą od dnia: instancja działa dłużej niż jeden dzień
+    mapa = _odnosniki(key, raw_html)
     out = []
     jedn_re = _UNIT_RE if 'class="unit unit_arti' in raw_html else _UNIT_PARA_RE
     for m in jedn_re.finditer(raw_html):
@@ -1311,10 +1364,10 @@ def _jednostki_html(key: str, raw_html: str) -> list[tuple[str, str, _dt.date | 
         struktura = _STRUKTURA_W_ART_RE.search(fragment, 1)
         if struktura and "cite-box" not in fragment[:struktura.start()]:
             fragment = fragment[:struktura.start()]
-        # wyśrodkowany akapit to nagłówek („CZĘŚĆ WOJSKOWA” w § 2 art. 316 k.k., t.j. 2016),
+        # wyśrodkowany akapit bywa nagłówkiem („CZĘŚĆ WOJSKOWA” w § 2 art. 316 k.k., t.j. 2016),
         # a samotne „(Dz. U. poz. 1638).” to zabłąkany przypis (art. 430 k.c., t.j. 2020)
         if "cite-box" not in fragment:
-            fragment = _OBCY_AKAPIT_RE.sub("", fragment)
+            fragment = _bez_obcych_akapitow(fragment)
             # odnośnik-glosa z wykazem dyrektyw w treści artykułu (art. 516 k.s.h., t.j. 2013)
             while (g := re.search(r'<div class="unit unit_none pro-gloss', fragment)):
                 fragment = fragment[:g.start()] + fragment[_koniec_div(fragment, g.start()):]
@@ -1351,7 +1404,7 @@ def _jednostki_html(key: str, raw_html: str) -> list[tuple[str, str, _dt.date | 
             out.append((wklejony.group(1).lower(), _strip_html(fragment[wklejony.start():]), None))
     out = _napraw_zlepki(key, out)
     out = _napraw_sklejki_html(key, out)
-    _jedn_cache[key] = out
+    _jedn_cache[key], _jedn_dzien[key] = out, dzis
     return out
 
 
@@ -1747,7 +1800,7 @@ async def _odpowiedz_pl(info: dict, art: str, ustep: str | None, ref: str) -> st
                 f"najnowszego tekstu jednolitego ({najnowszy['id']}) — awaria po stronie "
                 f"api.sejm.gov.pl. Spróbuj za chwilę.")
     if najnowszy["html"]:
-        text = await _fetch_pl(info)
+        text = await _fetch_pl(info, tj)
         if text is None:
             return f"❌ Nie udało się pobrać {info['name']} (sieć/ELI)"
         key = _klucz_pl(info)
@@ -1825,7 +1878,7 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
     html_teksty: list[str] = []
     data_html = ""
     if starszy:
-        await _fetch_pl(info)
+        await _fetch_pl(info, tj)
         key = _klucz_pl(info)
         if key in _html_cache:
             jedn = _jednostki_html(key, _html_cache[key])
@@ -1883,23 +1936,35 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
         return _odmowa_pdf(info, ref, ident, adres, url_pdf,
                            f"kontrola warstwy tekstowej PDF {kontrola_pdf}", starszy_id)
 
-    pisownia: list[tuple[str, str]] = []
+    pisownia: list[tuple[str, str]] = []        # różnice odstępów, które zostają w podanym tekście
+    przeniesiona: list[tuple[str, str]] = []    # „nie” złączone za najnowszym drukiem
     uwaga_odstepu = ""
     if rel == "identyczny":
         # Dwa niezależne źródła dają te same słowa: podajemy tekst urzędowy
-        # (HTML), a najnowszy t.j. potwierdza, że artykuł się nie zmienił.
+        # (HTML), a najnowszy t.j. potwierdza, że artykuł się nie zmienił. Pisownia „nie”
+        # idzie za najnowszym drukiem — wtedy to już nie jest dosłowny tekst z HTML (#17).
         tekst = next(h for h in html_teksty
                      if pdf_tj.klucz_porownania(h) == pdf_tj.klucz_porownania(jedn.tekst))
         uwaga_odstepu = _uwaga_sklejki(_klucz_pl(info), tekst, ustep)
-        pisownia = _pisownia_w_pdf(tekst, jedn, ustep)
-        zrodlo = "urzedowy_html"
-        wiernosc = "potwierdzona_identycznym_brzmieniem_w_najnowszym_tj"
-        naglowek = (f"(źródło: api.sejm.gov.pl, tekst urzędowy HTML t.j. {starszy_id}; "
-                    + ("treść zgodna, różnice w rozdzieleniu wyrazów" if pisownia
-                       else "brzmienie identyczne")
+        roznice = _pisownia_w_pdf(tekst, jedn, ustep)
+        if roznice:
+            z_html, druk = tekst, jedn.czysty()
+            tekst, przeniesiona = pdf_tj.lacz_nie_jak_w_druku(z_html, druk, od.raw_tok)
+            if ustep and przeniesiona:      # tylko zmiany w ustępie, który trafi do odpowiedzi
+                przed, po = _cut_ustep(z_html, ustep), _cut_ustep(tekst, ustep)
+                przeniesiona = pdf_tj.lacz_nie_jak_w_druku(przed, po, od.raw_tok)[1] if przed and po else []
+            pisownia = _pisownia_w_pdf(tekst, jedn, ustep)
+        zrodlo = "urzedowy_html_z_pisownia_nie_z_pdf" if przeniesiona else "urzedowy_html"
+        wiernosc = ("potwierdzona_bez_odstepow_i_interpunkcji_w_najnowszym_tj" if roznice
+                    else "potwierdzona_identycznym_brzmieniem_w_najnowszym_tj")
+        naglowek = (f"(źródło: api.sejm.gov.pl, tekst urzędowy HTML t.j. {starszy_id}"
+                    + (", pisownia „nie” wg najnowszego t.j.; " if przeniesiona else "; ")
+                    + ("treść zgodna (porównanie bez odstępów, interpunkcji i wielkości liter)" if roznice else "brzmienie identyczne")
                     + f" w najnowszym t.j. {adres} z {od.data_tj}, "
                     f"dostępnym tylko w PDF — odczyt {od.konwerter}, kontrola pdftotext: "
-                    f"{kontrola_pdf})")
+                    f"{kontrola_pdf})"
+                    + (f"\n⚠ TEKST Z DWÓCH ŹRÓDEŁ — słowa z urzędowego HTML, pisownia „nie” z NIEURZĘDOWEGO odczytu "
+                       f"PDF (sha256 {od.sha256[:16]}…); wiążący jest PDF: {url_pdf}" if przeniesiona else ""))
     else:
         if rel == "rozny":
             miedzy = _nowelizacje_miedzy(zmieniajace, data_html, od.data_tj)
@@ -1945,8 +2010,10 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
     aktualnosc, akt_kod, pola_nowel = _aktualnosc_pl(zmieniajace, od.data_tj)
 
     uwagi = "".join("\n\n" + u for u in jedn.uwagi)
-    if zrodlo == "urzedowy_html":
+    if rel == "identyczny":
         uwagi = uwaga_odstepu + uwagi
+        if przeniesiona:
+            uwagi = pdf_tj.uwaga_przeniesienia(przeniesiona, f"{adres}, odczyt PDF", starszy_id) + uwagi
         if pisownia:
             uwagi = pdf_tj.uwaga_pisowni(pisownia, f"w najnowszym t.j. ({adres}, odczyt PDF)") + uwagi
     if len(trafienia) > 1:
@@ -1962,12 +2029,15 @@ async def _odpowiedz_pdf(info: dict, tj: list[dict], art: str, ustep: str | None
     znacznik = "📜" if zrodlo == "urzedowy_html" else "📄"
     cytuj = (f"tekst urzędowy, t.j. {starszy_id}, potwierdzony w {adres}"
              if zrodlo == "urzedowy_html" else
+             f"{adres}, słowa wg urzędowego HTML t.j. {starszy_id}, pisownia wg nieurzędowego odczytu PDF"
+             if przeniesiona else
              f"nieurzędowy odczyt {adres} (PDF), nie tekst urzędowy")
     return (f"{znacznik} **{info['name']}**, {ref}\n{naglowek}\n"
             f"Aktualność: {aktualnosc}\n\n{tekst}{uwagi}\n\n"
             f"[dla modelu] zrodlo={zrodlo}; wiernosc={wiernosc}; aktualnosc={akt_kod}"
             f"{pola_nowel}; "
-            + ("pisownia=inna_w_najnowszym_tj; " if pisownia else "")
+            + ("pisownia=inna_w_najnowszym_tj; " if pisownia else
+               "pisownia=z_najnowszego_tj; " if przeniesiona else "")
             + f"cytuj_jako=„{cytuj}”; nie_nazywaj_tekstem_urzedowym="
             f"{'nie_dotyczy' if zrodlo == 'urzedowy_html' else 'tak'}")
 
@@ -2009,23 +2079,21 @@ async def _akt_z_adresu(tekst: str) -> dict | str | None:
         rok, poz = m.group("rok"), m.group("poz")
     else:
         pub, rok, poz = m.group("pub2").upper(), m.group("rok2"), m.group("poz2")
-    ident = klucz = f"{pub}/{rok}/{poz}"
+    ident = klucz = f"{pub}/{rok}/{poz.lstrip('0') or '0'}"   # „poz. 093” to pozycja 93
     if klucz in _akty_z_adresu and time.time() - _akty_z_adresu[klucz][0] < _KATALOG_TTL:
         return _akty_z_adresu[klucz][1]
-    base = "https://api.sejm.gov.pl/eli/acts"
     async with httpx.AsyncClient(follow_redirects=True, timeout=25, headers=_HEADERS) as c:
-        r = await c.get(f"{base}/{ident}")
-        if r.status_code == 404:
-            return (f"❌ W {'Dzienniku Ustaw' if pub == 'DU' else 'Monitorze Polskim'} nie ma pozycji "
-                    f"{_adres_dz_u(ident)} (API ELI: 404).")
-        r.raise_for_status()
-        meta = r.json()
+        try:
+            meta = await _pobierz_metadane(c, ident)
+        except AwariaMetadanych as e:
+            if e.http == 404:
+                return (f"❌ W {'Dzienniku Ustaw' if pub == 'DU' else 'Monitorze Polskim'} nie ma pozycji "
+                        f"{_adres_dz_u(ident)} (API ELI: 404).")
+            raise
         dla = (meta.get("references") or {}).get("Tekst jednolity dla aktu") or []
         if dla and dla[0].get("id"):
             ident = dla[0]["id"]
-            r = await c.get(f"{base}/{ident}")
-            r.raise_for_status()
-            meta = r.json()
+            meta = await _pobierz_metadane(c, ident)
     if meta.get("type") in _TYPY_UMOWY:
         wynik = (f"❌ {_adres_dz_u(ident)} to {(meta.get('type') or 'akt').lower()} "
                  f"({(meta.get('title') or '')[:100]}). Umowy międzynarodowe są w ELI tylko jako PDF "
@@ -2549,6 +2617,9 @@ async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str,
     zm = wersja["zmieniajace"]
     po = [c for c, d in zm if d and d <= dzis and (not skons or d > wersja["data"])]
     przyszle = [f"{c} (od {d:%d.%m.%Y})" for c, d in zm if d and d > dzis]
+    # CELLAR nie podaje czytelnej daty części aktów zmieniających (sprostowania, komunikaty, stare rozporządzenia i decyzje):
+    # nie wiemy, czy ten tekst je uwzględnia. Projekt Komisji (5…PC…) niczego jeszcze nie zmienił.
+    zm_bez_daty = [c for c, d in zm if not d and not re.match(r'5\d{4}PC', c)]
     if wersja["blad"]:
         aktualnosc = ("nieustalona — CELLAR nie odpowiedział na pytanie o wersje "
                       "skonsolidowane i akty zmieniające; to tekst pierwotny, mógł zostać zmieniony")
@@ -2557,6 +2628,12 @@ async def _odpowiedz_eu(info: dict, art: str, ustep: str | None, ref: str,
         aktualnosc = (f"nieustalona — {'po dacie tej wersji ' if skons else ''}weszły w życie "
                       f"akty zmieniające: {', '.join(po)}; sprawdź, czy dotyczą tego artykułu")
         akt_kod = f"nieustalona_{len(po)}_aktow_zmieniajacych_po_wersji"
+        if zm_bez_daty:
+            aktualnosc += f". Akty zmieniające bez daty wejścia w życie w CELLAR: {', '.join(zm_bez_daty)}"
+    elif zm_bez_daty:
+        aktualnosc = (f"nieustalona — CELLAR nie podaje daty wejścia w życie aktów zmieniających: "
+                      f"{', '.join(zm_bez_daty)}; sprawdź, czy ten tekst je uwzględnia i czy dotyczą tego artykułu")
+        akt_kod = "nieustalona_zmiany_bez_daty"
     else:
         aktualnosc = ("wg CELLAR " + (f"po dacie tej wersji ({wersja['data']:%d.%m.%Y}) "
                                       if skons else "")
@@ -2698,11 +2775,13 @@ async def verify_article(citation: str) -> str:
 
     try:
         info = await _akt_z_adresu(act)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, AwariaMetadanych):
         return f"❌ Nie udało się pobrać metadanych aktu {act} z api.sejm.gov.pl"
     if info is None:
         try:
             info = await _rozporzadzenie_z_tytulu(act)
+        except AwariaMetadanych:
+            return f"❌ Nie udało się pobrać metadanych aktu {act} z api.sejm.gov.pl"
         except httpx.HTTPError:
             return f"❌ Nie udało się przeszukać rozporządzeń w api.sejm.gov.pl"
     if info is None:

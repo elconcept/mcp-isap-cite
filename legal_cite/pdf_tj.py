@@ -1033,6 +1033,7 @@ class OdczytPDF:
     wyjasnienia: bytearray           # które słowa warstwy to nagłówki stron i przypisy
     md: str = ""                     # drzewo eli2md — do wyboru brzmień na inny dzień (na_dzien)
     znaczniki: bytearray = dataclasses.field(default_factory=bytearray)  # ODN/ETYK słów warstwy
+    dzien: _dt.date | None = None    # dzień, na który wybrano brzmienia w jednostkach
 
     def wiernosc(self, jedn: Jednostka) -> WynikWiernosci:
         """Kontrola jednostki na warstwie tekstowej tego odczytu."""
@@ -1043,6 +1044,12 @@ class OdczytPDF:
 
 
 _odczyty: dict[str, OdczytPDF] = {}
+
+
+def _na_dzis(od: OdczytPDF) -> bool:
+    return od.dzien is None or od.dzien == _dt.date.today()
+
+
 _blokady: dict[str, asyncio.Lock] = {}
 # Konwersja eli2md to minuta CPU i setki MB; przy dowolnych ustawach (adres Dz.U.,
 # katalog) seria zapytań o różne akty uruchamiała je równolegle — jedna naraz.
@@ -1172,12 +1179,18 @@ async def odczyt(ident: str, meta_tj: dict | None = None, plik_u: str | None = N
     z Dz.U. plik typu „U” z ELI (tekst ujednolicony Kancelarii Sejmu, np.
     Konstytucja: D19970483Lj.pdf); pamięć podręczna osobna."""
     klucz = ident + ("#U" if plik_u else "")
-    if klucz in _odczyty:
+    if klucz in _odczyty and _na_dzis(_odczyty[klucz]):
         return _odczyty[klucz]
     lock = _blokady.setdefault(klucz, asyncio.Lock())
     async with lock:
         if klucz in _odczyty:
-            return _odczyty[klucz]
+            od = _odczyty[klucz]
+            if not _na_dzis(od):    # konwersja zostaje, brzmienia wybieramy na nowy dzień
+                dzien = _dt.date.today()
+                jednostki, monotoniczne = await asyncio.to_thread(jednostki_md, od.md, od.przypisy, dzien)
+                od = _odczyty[klucz] = dataclasses.replace(
+                    od, jednostki=jednostki, monotoniczne=monotoniczne, dzien=dzien)
+            return od
         pub, year, pos = ident.split("/")
         url_pdf = (f"{BASE}/{pub}/{year}/{pos}/text/U/{plik_u}" if plik_u
                    else f"{BASE}/{pub}/{year}/{pos}/text.pdf")
@@ -1203,7 +1216,8 @@ async def odczyt(ident: str, meta_tj: dict | None = None, plik_u: str | None = N
                 asyncio.to_thread(_konwertuj, pdf_path, md_path),
                 asyncio.to_thread(_warstwa, pdf_path, txt_path))
         przypisy = przypisy_md(md)
-        jednostki, monotoniczne = jednostki_md(md, przypisy)
+        dzien = _dt.date.today()
+        jednostki, monotoniczne = jednostki_md(md, przypisy, dzien)
         raw_tok, znaczniki = _tokeny_warstwy(raw) if raw else ([], bytearray())
         wyjasnienia = wyjasnienia_warstwy(raw_tok, przypisy, pos.rstrip("U"), znaczniki)
         wynik = OdczytPDF(ident=ident, url_pdf=url_pdf, sha256=sha,
@@ -1211,7 +1225,8 @@ async def odczyt(ident: str, meta_tj: dict | None = None, plik_u: str | None = N
                           adres=meta_tj.get("displayAddress") or ident,
                           konwerter=wersja, pdftotext=wersja_pdftotext() if raw else None,
                           jednostki=jednostki, przypisy=przypisy, monotoniczne=monotoniczne,
-                          raw_tok=raw_tok, wyjasnienia=wyjasnienia, md=md, znaczniki=znaczniki)
+                          raw_tok=raw_tok, wyjasnienia=wyjasnienia, md=md, znaczniki=znaczniki,
+                          dzien=dzien)
         logger.info("odczyt pdf %s: artykulow=%d monotonicznie=%s pdftotext=%s",
                     ident, len(jednostki), monotoniczne, bool(raw))
         _odczyty[klucz] = wynik
@@ -1255,10 +1270,47 @@ def roznice_pisowni(a: str, b: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(out))
 
 
+def _litery(s: str) -> list[tuple[str, int]]:
+    """Litery tekstu (NFKC, małe) z pozycją w oryginale."""
+    return [(z, i) for i, ch in enumerate(s) for z in unicodedata.normalize("NFKC", ch).lower() if z.isalpha()]
+
+
+def lacz_nie_jak_w_druku(html: str, druk: str, raw_tok: list[str]) -> tuple[str, list[tuple[str, str]]]:
+    """Tekst z HTML, w którym „nie” jest złączone z następnym wyrazem tam, gdzie łączy je odczyt PDF („nie
+    dłużej” → „niedłużej”, #17), i lista wykonanych zmian [(zapis w HTML, zapis po zmianie)] bez powtórzeń.
+    Tylko ten rodzaj różnicy i tylko formy, które ma też pdftotext: w ustawach ze słownika chodziło o „nie”
+    w 329 z 330 artykułów z różnicą, a inny odstęp bywa wadą jednego ze źródeł (HTML ustawy o PIT, art. 1:
+    „solidar nościową”). Gdy ciągi liter nie są równe, tekst zostaje bez zmian."""
+    a, b = _litery(html), _litery(druk)
+    if [x for x, _ in a] != [x for x, _ in b]:
+        return html, []
+    slowa, zmiany = set(raw_tok), []
+    for m in re.finditer(r"(?<![^\W_])(nie)\s+([^\W\d_]+)(?![^\W_])", html, re.I):
+        if not m.group(2).isalpha():    # „½” i „²” pasują do wzorca, a w mapie liter ich nie ma
+            continue
+        k = bisect.bisect_left(a, m.start(2), key=lambda x: x[1])   # pierwsza litera wyrazu po „nie”
+        od, do = b[k - 3][1], b[k + len(m.group(2)) - 1][1] + 1
+        nowy = m.group(1) + m.group(2)
+        # w druku to też musi być osobny wyraz: „niepóźniejniż” to zgubiony odstęp, nie pisownia
+        if (druk[od:do].lower() == nowy.lower() and nowy.lower() in slowa
+                and not druk[od - 1:od].isalnum() and not druk[do:do + 1].isalnum()):
+            zmiany.append((m.span(), m.group(0), nowy))
+    for (od, do), _, nowy in reversed(zmiany):
+        html = html[:od] + nowy + html[do:]
+    return html, list(dict.fromkeys((" ".join(stary.split()), nowy) for _, stary, nowy in zmiany))
+
+
 def uwaga_pisowni(pary: list[tuple[str, str]], gdzie: str) -> str:
     opis = "; ".join(f"„{tam}” zamiast „{tu}”" for tu, tam in pary[:10])
     wiecej = f" i {len(pary) - 10} innych" if len(pary) > 10 else ""
     return f"\n\n⚠ Pisownia łączna i rozdzielna: {gdzie} artykuł ma zapis {opis}{wiecej}."
+
+
+def uwaga_przeniesienia(pary: list[tuple[str, str]], najnowszy: str, starszy: str) -> str:
+    opis = "; ".join(f"„{tam}” (HTML: „{tu}”)" for tu, tam in pary[:10])
+    wiecej = f" i {len(pary) - 10} innych" if len(pary) > 10 else ""
+    return (f"\n\n⚠ Pisownia „nie” jak w najnowszym t.j. ({najnowszy}), inna niż w HTML t.j. {starszy}: "
+            f"{opis}{wiecej}.")
 
 
 # wyrażenie liczbowe z tym, co zmienia jego wartość: znak, separator dziesiętny, ułamek, %/‰
